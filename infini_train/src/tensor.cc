@@ -503,7 +503,8 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   auto ndim = dims_.size();
   auto start_dim = start >= 0 ? start : start + ndim;
   auto end_dim = end >= 0 ? end : end + ndim;
-  CHECK(start_dim >= 0 && end_dim >= start_dim && end_dim <= ndim);
+  CHECK(start_dim >= 0 && end_dim >= start_dim &&
+        end_dim < static_cast<int64_t>(ndim));
 
   std::vector<int64_t> new_shape;
   int64_t flatten_size = 1;
@@ -1198,5 +1199,11 @@ void Tensor::Print(std::ostream &os) const {
     os << ",";
   }
   os << "))\n";
+}
+
+std::shared_ptr<Tensor> EnsureContiguous(
+    const std::shared_ptr<Tensor> &tensor) {
+  CHECK(tensor != nullptr) << "EnsureContiguous: tensor must not be null";
+  return tensor->IsContiguous() ? tensor : tensor->Contiguous();
 }
 }  // namespace infini_train

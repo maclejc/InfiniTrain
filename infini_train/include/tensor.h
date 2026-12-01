@@ -322,4 +322,5 @@ std::shared_ptr<Tensor> operator*(float scalar,
                                   const std::shared_ptr<Tensor> &t);
 std::shared_ptr<Tensor> operator*(const std::shared_ptr<Tensor> &t,
                                   float scalar);
+std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &tensor);
 }  // namespace infini_train

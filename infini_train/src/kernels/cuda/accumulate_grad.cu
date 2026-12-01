@@ -106,6 +106,62 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
       },
       "CUDA AdamAccumulateGrad");
 }
+template <typename T>
+__global__ void SGDAccumulateGradKernel(const T *__restrict__ grad_data,
+                                        T *__restrict__ param_data,
+                                        T *__restrict__ vel_data,
+                                        size_t num_elements,
+                                        float learning_rate, float momentum,
+                                        float dampening, float weight_decay,
+                                        bool nesterov, int64_t t) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    float g = common::cuda::Cast<float>(grad_data[idx]);
+    float p = common::cuda::Cast<float>(param_data[idx]);
+    if (weight_decay != 0.0f) {
+      g += weight_decay * p;
+    }
+    if (momentum != 0.0f && vel_data != nullptr) {
+      float b = (t == 1)
+                    ? g
+                    : (momentum * common::cuda::Cast<float>(vel_data[idx]) +
+                       (1.0f - dampening) * g);
+      vel_data[idx] = common::cuda::Cast<T>(b);
+      g = nesterov ? (g + momentum * b) : b;
+    }
+    param_data[idx] = common::cuda::Cast<T>(p - learning_rate * g);
+  }
+}
+
+void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+                       const std::shared_ptr<Tensor> &param,
+                       const std::shared_ptr<Tensor> &velocity,
+                       float learning_rate, float momentum, float dampening,
+                       float weight_decay, bool nesterov, int64_t t) {
+  size_t num_elements = grad->NumElements();
+  int threads_per_block = 256;
+  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
+
+  auto device = grad->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      grad->Dtype(),
+      [=]<typename T>() {
+        SGDAccumulateGradKernel<<<num_blocks, threads_per_block, 0,
+                                  cuda_stream>>>(
+            static_cast<const T *>(grad->DataPtr()),
+            static_cast<T *>(param->DataPtr()),
+            velocity ? static_cast<T *>(velocity->DataPtr()) : nullptr,
+            num_elements, learning_rate, momentum, dampening, weight_decay,
+            nesterov, t);
+      },
+      "CUDA SGDAccumulateGrad");
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -114,5 +170,6 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGrad)
 
 #undef REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL

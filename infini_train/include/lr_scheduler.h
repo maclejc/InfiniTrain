@@ -103,6 +103,21 @@ class StepLR : public LRScheduler {
   const float gamma_ = 0.1f;
 };
 
+class CosineAnnealingLR : public LRScheduler {
+ public:
+  CosineAnnealingLR(std::shared_ptr<Optimizer> optimizer, int64_t t_max,
+                    float eta_min = 0.0f, int64_t last_step = -1);
+  ~CosineAnnealingLR() override = default;
+
+ protected:
+  float GetChainedFormLR() const override;
+  float GetClosedFormLR() const override;
+
+ private:
+  const int64_t t_max_ = 1;
+  const float eta_min_ = 0.0f;
+};
+
 class LinearLR : public LRScheduler {
  public:
   LinearLR(std::shared_ptr<Optimizer> optimizer,

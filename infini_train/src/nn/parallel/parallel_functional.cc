@@ -138,8 +138,9 @@ std::vector<std::shared_ptr<Module>> Replicate(
     auto &module = modules[idx];
     module_indices[module.get()] = idx;
     for (int replica_idx = 0; replica_idx < num_replicas; ++replica_idx) {
-      module_copies[replica_idx].push_back(
-          module->ReplicateForDataParallel(replica_idx));
+      auto replica = module->ReplicateForDataParallel(replica_idx);
+      replica->Train(module->is_training());
+      module_copies[replica_idx].push_back(std::move(replica));
     }
   }
 

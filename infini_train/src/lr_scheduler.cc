@@ -237,6 +237,49 @@ float StepLR::GetChainedFormLR() const {
   return lr * gamma_;
 }
 
+CosineAnnealingLR::CosineAnnealingLR(std::shared_ptr<Optimizer> optimizer,
+                                     int64_t t_max, float eta_min,
+                                     int64_t last_step)
+    : LRScheduler(std::move(optimizer), last_step),
+      t_max_(t_max),
+      eta_min_(eta_min) {
+  CHECK_GT(t_max_, 0) << "CosineAnnealingLR: t_max must be > 0.";
+  CHECK_GE(eta_min_, 0.0f) << "CosineAnnealingLR: eta_min must be >= 0.";
+}
+
+float CosineAnnealingLR::GetClosedFormLR() const {
+  if (last_step_ <= 0) {
+    return base_lr_;
+  }
+  const float cos_val =
+      std::cos(std::numbers::pi_v<float> * static_cast<float>(last_step_) /
+               static_cast<float>(t_max_));
+  return eta_min_ + 0.5f * (base_lr_ - eta_min_) * (1.0f + cos_val);
+}
+
+float CosineAnnealingLR::GetChainedFormLR() const {
+  if (last_step_ <= 0) {
+    return base_lr_;
+  }
+  const float lr = optimizer_->learning_rate();
+  if ((last_step_ - 1 - t_max_) % (2 * t_max_) == 0) {
+    const float step_factor =
+        0.5f * (1.0f - std::cos(std::numbers::pi_v<float> /
+                                static_cast<float>(t_max_)));
+    return lr + (base_lr_ - eta_min_) * step_factor;
+  }
+  const float prev_cos =
+      std::cos(std::numbers::pi_v<float> * static_cast<float>(last_step_ - 1) /
+               static_cast<float>(t_max_));
+  const float curr_cos =
+      std::cos(std::numbers::pi_v<float> * static_cast<float>(last_step_) /
+               static_cast<float>(t_max_));
+  if (std::abs(1.0f + prev_cos) < 1e-7f) {
+    return GetClosedFormLR();
+  }
+  return ((1.0f + curr_cos) / (1.0f + prev_cos)) * (lr - eta_min_) + eta_min_;
+}
+
 LinearLR::LinearLR(std::shared_ptr<Optimizer> optimizer, float start_factor,
                    float end_factor, int64_t total_iters, int64_t last_step)
     : LRScheduler(std::move(optimizer), last_step),
