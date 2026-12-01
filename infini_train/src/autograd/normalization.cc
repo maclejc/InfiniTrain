@@ -60,4 +60,67 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Backward(
               grad_output);
   return {grad_input, grad_weight, grad_bias};
 }
+
+BatchNorm2d::BatchNorm2d(std::shared_ptr<Tensor> running_mean,
+                         std::shared_ptr<Tensor> running_var,
+                         std::shared_ptr<Tensor> num_batches_tracked,
+                         bool training, float eps, float momentum)
+    : Function(kType),
+      running_mean_(std::move(running_mean)),
+      running_var_(std::move(running_var)),
+      num_batches_tracked_(std::move(num_batches_tracked)),
+      training_(training),
+      eps_(eps),
+      momentum_(momentum) {}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 3);
+  const auto input = EnsureContiguous(input_tensors[0]);
+  const auto weight = EnsureContiguous(input_tensors[1]);
+  const auto bias = EnsureContiguous(input_tensors[2]);
+
+  auto device = input->GetDevice().type();
+  auto [output, save_mean, save_invstd] =
+      Dispatcher::Instance()
+          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>>>(
+              {device, "BatchNorm2dForward"}, input, weight, bias,
+              running_mean_, running_var_, num_batches_tracked_, training_,
+              eps_, momentum_);
+  return {output, save_mean, save_invstd};
+}
+
+void BatchNorm2d::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  CHECK_EQ(output_tensors.size(), 3);
+  const auto input = EnsureContiguous(input_tensors[0]);
+  const auto weight = EnsureContiguous(input_tensors[1]);
+  const auto &save_mean = output_tensors[1];
+  const auto &save_invstd = output_tensors[2];
+  ctx_.MarkNonDifferentiable({save_mean, save_invstd});
+  ctx_.SaveForBackward({input, weight, save_mean, save_invstd});
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  auto saved_tensors = ctx_.GetSavedTensors();
+  CHECK_EQ(saved_tensors.size(), 4);
+  CHECK_GE(grad_outputs.size(), 1);
+  const auto &input = saved_tensors[0];
+  const auto &weight = saved_tensors[1];
+  const auto &save_mean = saved_tensors[2];
+  const auto &save_invstd = saved_tensors[3];
+  const auto grad_output = EnsureContiguous(grad_outputs[0]);
+
+  auto device = input->GetDevice().type();
+  auto [grad_input, grad_weight, grad_bias] =
+      Dispatcher::Instance()
+          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>>>(
+              {device, "BatchNorm2dBackward"}, input, weight, save_mean,
+              save_invstd, grad_output, training_);
+  return {grad_input, grad_weight, grad_bias};
+}
 }  // namespace infini_train::autograd

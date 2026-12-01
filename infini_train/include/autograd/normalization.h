@@ -27,4 +27,30 @@ class LayerNorm : public Function {
  private:
   const float eps_ = 1e-5f;
 };
+
+class BatchNorm2d : public Function {
+ public:
+  static constexpr char kType[] = "BatchNorm2dFunction";
+
+  BatchNorm2d(std::shared_ptr<Tensor> running_mean,
+              std::shared_ptr<Tensor> running_var,
+              std::shared_ptr<Tensor> num_batches_tracked, bool training,
+              float eps, float momentum);
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::shared_ptr<Tensor> running_mean_;
+  std::shared_ptr<Tensor> running_var_;
+  std::shared_ptr<Tensor> num_batches_tracked_;
+  const bool training_ = true;
+  const float eps_ = 1e-5f;
+  const float momentum_ = 0.1f;
+};
 }  // namespace infini_train::autograd

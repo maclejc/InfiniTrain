@@ -65,4 +65,61 @@ std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
       function::Rsqrt(function::Mean(function::Pow(x[0], 2), -1, true) + eps_);
   return {norm * parameters_[kParamWeightName]};
 }
+
+BatchNorm2d::BatchNorm2d(int64_t num_features, float eps, float momentum,
+                         Device device)
+    : CloneableModule(kType),
+      num_features_(num_features),
+      eps_(eps),
+      momentum_(momentum) {
+  CHECK_GT(num_features_, 0);
+  CHECK_GT(eps_, 0.0f);
+  CHECK_GE(momentum_, 0.0f);
+  CHECK_LE(momentum_, 1.0f);
+  device_ = device;
+
+  parameters_[kParamWeightName] =
+      std::make_shared<Tensor>(std::vector<int64_t>{num_features_},
+                               DataType::kFLOAT32, device_)
+          ->RequiresGrad();
+  parameters_[kParamBiasName] =
+      std::make_shared<Tensor>(std::vector<int64_t>{num_features_},
+                               DataType::kFLOAT32, device_)
+          ->RequiresGrad();
+
+  buffers_[kBufferRunningMeanName] = std::make_shared<Tensor>(
+      std::vector<int64_t>{num_features_}, DataType::kFLOAT32, device_);
+  buffers_[kBufferRunningVarName] = std::make_shared<Tensor>(
+      std::vector<int64_t>{num_features_}, DataType::kFLOAT32, device_);
+  buffers_[kBufferNumBatchesTrackedName] = std::make_shared<Tensor>(
+      std::vector<int64_t>{1}, DataType::kINT64, device_);
+
+  ResetParameters();
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  auto outputs =
+      std::make_shared<autograd::BatchNorm2d>(
+          buffers_[kBufferRunningMeanName], buffers_[kBufferRunningVarName],
+          buffers_[kBufferNumBatchesTrackedName], is_training_, eps_, momentum_)
+          ->Apply({input_tensors[0], parameters_[kParamWeightName],
+                   parameters_[kParamBiasName]});
+  return {outputs[0]};
+}
+
+int64_t BatchNorm2d::num_features() const { return num_features_; }
+
+float BatchNorm2d::eps() const { return eps_; }
+
+float BatchNorm2d::momentum() const { return momentum_; }
+
+void BatchNorm2d::ResetParameters() {
+  init::Ones(parameters_[kParamWeightName]);
+  init::Zeros(parameters_[kParamBiasName]);
+  init::Zeros(buffers_[kBufferRunningMeanName]);
+  init::Ones(buffers_[kBufferRunningVarName]);
+  buffers_[kBufferNumBatchesTrackedName]->Fill(int64_t{0});
+}
 }  // namespace infini_train::nn
