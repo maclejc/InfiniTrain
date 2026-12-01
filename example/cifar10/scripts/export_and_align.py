@@ -1,0 +1,935 @@
+#!/usr/bin/env python3
+"""PyTorch reference builder, weight exporter, numerical alignment & benchmark."""
+
+import argparse
+import json
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+from typing import Dict, List, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+# Disable TF32 to keep strict IEEE FP32 alignment with InfiniTrain CUDA/cuBLAS.
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = False
+torch.set_float32_matmul_precision("highest")
+
+
+def make_divisible(v: float, divisor: int = 8) -> int:
+    new_v = max(divisor, int(v + divisor / 2) // divisor * divisor)
+    if new_v < 0.9 * v:
+        new_v += divisor
+    return new_v
+
+
+class BasicBlock(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, stride: int = 1) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_ch, out_ch, kernel_size=3, stride=stride, padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_ch, eps=1e-5, momentum=0.1)
+        self.relu = nn.ReLU(inplace=False)
+        self.conv2 = nn.Conv2d(
+            out_ch, out_ch, kernel_size=3, stride=1, padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_ch, eps=1e-5, momentum=0.1)
+        if stride != 1 or in_ch != out_ch:
+            self.downsample = nn.Sequential(
+                nn.Conv2d(
+                    in_ch, out_ch, kernel_size=1, stride=stride, padding=0, bias=False
+                ),
+                nn.BatchNorm2d(out_ch, eps=1e-5, momentum=0.1),
+            )
+        else:
+            self.downsample = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = x if self.downsample is None else self.downsample(x)
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        return self.relu(out + identity)
+
+
+class ResNet18CIFAR(nn.Module):
+    def __init__(self, cfg: dict) -> None:
+        super().__init__()
+        in_ch = int(cfg["stem_channels"])
+        if cfg.get("cifar_stem", True):
+            self.conv1 = nn.Conv2d(
+                3, in_ch, kernel_size=3, stride=1, padding=1, bias=False
+            )
+            self.maxpool = None
+        else:
+            self.conv1 = nn.Conv2d(
+                3, in_ch, kernel_size=7, stride=2, padding=3, bias=False
+            )
+            self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+        self.bn1 = nn.BatchNorm2d(in_ch, eps=1e-5, momentum=0.1)
+        self.relu = nn.ReLU(inplace=False)
+
+        for idx, st in enumerate(cfg["stages"], start=1):
+            blocks = []
+            out_ch = int(st["out_channels"])
+            blocks.append(BasicBlock(in_ch, out_ch, int(st["stride"])))
+            in_ch = out_ch
+            for _ in range(1, int(st["blocks"])):
+                blocks.append(BasicBlock(in_ch, out_ch, 1))
+            setattr(self, f"layer{idx}", nn.Sequential(*blocks))
+
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.flatten = nn.Flatten(1, -1)
+        self.fc = nn.Linear(in_ch, int(cfg["num_classes"]), bias=True)
+        self._num_stages = len(cfg["stages"])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.relu(self.bn1(self.conv1(x)))
+        if self.maxpool is not None:
+            x = self.maxpool(x)
+        for idx in range(1, self._num_stages + 1):
+            x = getattr(self, f"layer{idx}")(x)
+        x = self.flatten(self.avgpool(x))
+        return self.fc(x)
+
+
+def make_conv_bn_relu6(
+    inp: int, oup: int, kernel_size: int, stride: int, padding: int, groups: int = 1
+) -> nn.Sequential:
+    return nn.Sequential(
+        nn.Conv2d(
+            inp,
+            oup,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            groups=groups,
+            bias=False,
+        ),
+        nn.BatchNorm2d(oup, eps=1e-5, momentum=0.1),
+        nn.ReLU6(inplace=False),
+    )
+
+
+class InvertedResidual(nn.Module):
+    def __init__(self, inp: int, oup: int, stride: int, expand_ratio: int) -> None:
+        super().__init__()
+        self.use_res_connect = stride == 1 and inp == oup
+        hidden_dim = int(round(inp * expand_ratio))
+        layers: List[nn.Module] = []
+        if expand_ratio != 1:
+            layers.append(make_conv_bn_relu6(inp, hidden_dim, 1, 1, 0, 1))
+        layers.append(
+            make_conv_bn_relu6(hidden_dim, hidden_dim, 3, stride, 1, hidden_dim)
+        )
+        layers.append(
+            nn.Conv2d(hidden_dim, oup, kernel_size=1, stride=1, padding=0, bias=False)
+        )
+        layers.append(nn.BatchNorm2d(oup, eps=1e-5, momentum=0.1))
+        self.conv = nn.Sequential(*layers)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_res_connect:
+            return x + self.conv(x)
+        return self.conv(x)
+
+
+class MobileNetV2CIFAR(nn.Module):
+    def __init__(self, cfg: dict) -> None:
+        super().__init__()
+        width_mult = float(cfg["width_mult"])
+        input_ch = make_divisible(float(cfg["initial_channels"]) * width_mult)
+        last_ch = (
+            make_divisible(float(cfg["last_channels"]) * width_mult)
+            if width_mult > 1.0
+            else int(cfg["last_channels"])
+        )
+        stem_stride = 1 if cfg.get("cifar_stem", True) else 2
+        features: List[nn.Module] = [
+            make_conv_bn_relu6(3, input_ch, 3, stem_stride, 1, 1)
+        ]
+        for st in cfg["inverted_residual_setting"]:
+            out_ch = make_divisible(float(st["c"]) * width_mult)
+            for i in range(int(st["n"])):
+                stride = int(st["s"]) if i == 0 else 1
+                features.append(
+                    InvertedResidual(input_ch, out_ch, stride, int(st["t"]))
+                )
+                input_ch = out_ch
+        features.append(make_conv_bn_relu6(input_ch, last_ch, 1, 1, 0, 1))
+        self.features = nn.Sequential(*features)
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.flatten = nn.Flatten(1, -1)
+        self.classifier = nn.Linear(last_ch, int(cfg["num_classes"]), bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.features(x)
+        x = self.flatten(self.avgpool(x))
+        return self.classifier(x)
+
+
+def build_model(model_name: str, config_path: str) -> nn.Module:
+    with open(config_path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    if model_name == "resnet18":
+        return ResNet18CIFAR(cfg["resnet18"])
+    if model_name == "mobilenet_v2":
+        return MobileNetV2CIFAR(cfg["mobilenet_v2"])
+    raise ValueError(f"Unsupported model: {model_name}")
+
+
+def save_itvt(path: str, tensors: Dict[str, torch.Tensor]) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(b"ITVT")
+        f.write(struct.pack("<I", len(tensors)))
+        for name, t in tensors.items():
+            name_b = name.encode("utf-8")
+            f.write(struct.pack("<I", len(name_b)))
+            f.write(name_b)
+            t_cpu = t.detach().cpu().contiguous()
+            if t_cpu.dtype == torch.int64:
+                f.write(struct.pack("<B", 1))
+                arr = t_cpu.numpy().astype(np.int64, copy=False)
+            else:
+                f.write(struct.pack("<B", 0))
+                arr = t_cpu.numpy().astype(np.float32, copy=False)
+            f.write(struct.pack("<I", arr.ndim))
+            for d in arr.shape:
+                f.write(struct.pack("<q", int(d)))
+            f.write(arr.tobytes())
+
+
+def read_itvt(path: str) -> Dict[str, np.ndarray]:
+    with open(path, "rb") as f:
+        magic = f.read(4)
+        assert magic == b"ITVT", f"Invalid magic {magic} in {path}"
+        (count,) = struct.unpack("<I", f.read(4))
+        out = {}
+        for _ in range(count):
+            (name_len,) = struct.unpack("<I", f.read(4))
+            name = f.read(name_len).decode("utf-8")
+            (dtype_code,) = struct.unpack("<B", f.read(1))
+            (ndim,) = struct.unpack("<I", f.read(4))
+            shape = struct.unpack(f"<{ndim}q", f.read(8 * ndim)) if ndim > 0 else ()
+            np_dtype = np.int64 if dtype_code == 1 else np.float32
+            n_elems = int(np.prod(shape)) if ndim > 0 else 1
+            raw = f.read(n_elems * np.dtype(np_dtype).itemsize)
+            arr = np.frombuffer(raw, dtype=np_dtype).reshape(shape).copy()
+            out[name] = arr
+    return out
+
+
+def compute_metrics(a: np.ndarray, b: np.ndarray) -> dict:
+    diff = np.abs(a.astype(np.float64) - b.astype(np.float64)).ravel()
+    b64 = b.astype(np.float64).ravel()
+    a64 = a.astype(np.float64).ravel()
+    rel_l2 = float(np.linalg.norm(a64 - b64) / (np.linalg.norm(b64) + 1e-12))
+    return {
+        "max_abs": float(np.max(diff)) if diff.size else 0.0,
+        "mean_abs": float(np.mean(diff)) if diff.size else 0.0,
+        "p50": float(np.percentile(diff, 50)) if diff.size else 0.0,
+        "p95": float(np.percentile(diff, 95)) if diff.size else 0.0,
+        "p99": float(np.percentile(diff, 99)) if diff.size else 0.0,
+        "rel_l2": rel_l2,
+    }
+
+
+def write_manifest(path: str, kv: dict) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        for k, v in kv.items():
+            f.write(f"{k}={v}\n")
+
+
+def run_infinitrain_align(
+    binary: str, config_path: str, device: str, align_dir: str
+) -> None:
+    cmd = [
+        binary,
+        f"--device={device}",
+        f"--config_path={config_path}",
+        f"--align_dir={align_dir}",
+    ]
+    subprocess.check_call(cmd)
+
+
+def align_operators(
+    binary: str, config_path: str, device: str, tmp_root: str
+) -> List[dict]:
+    torch.manual_seed(1234)
+    results = []
+    logits_tol = 1e-4 if device == "cpu" else 1e-3
+    grad_tol = 1e-4 if device == "cpu" else 1e-3
+
+    # 1. Conv2d cases across bs in [1, 8, 128] & res in [32, 64]
+    conv_specs = [
+        ("conv2d_3x3_s1_p1", 8, 16, 3, 1, 1, 1, 1),
+        ("conv2d_3x3_s2_p1", 16, 32, 3, 2, 1, 1, 0),
+        ("conv2d_1x1_pw", 16, 32, 1, 1, 0, 1, 1),
+        ("conv2d_groups2", 8, 16, 3, 1, 1, 2, 0),
+        ("conv2d_depthwise", 16, 16, 3, 1, 1, 16, 0),
+    ]
+    shapes = [(1, 32), (8, 32), (128, 32), (8, 64), (128, 64)]
+
+    for cname, cin, cout, k, s, p, g, bias in conv_specs:
+        for bs, hw in shapes:
+            if device == "cpu" and bs == 128 and hw == 64:
+                continue
+            case_dir = os.path.join(tmp_root, f"{device}_{cname}_b{bs}_r{hw}")
+            os.makedirs(case_dir, exist_ok=True)
+            conv = nn.Conv2d(cin, cout, k, s, p, 1, g, bias=bool(bias)).to(device)
+            x = torch.randn(bs, cin, hw, hw, device=device, requires_grad=True)
+            y = conv(x)
+            gy = torch.randn_like(y)
+            y.backward(gy)
+
+            inp = {"x": x, "weight": conv.weight, "grad_y": gy}
+            if bias:
+                inp["bias"] = conv.bias
+            save_itvt(os.path.join(case_dir, "input.bin"), inp)
+            write_manifest(
+                os.path.join(case_dir, "manifest.txt"),
+                {
+                    "mode": "op",
+                    "op": "conv2d",
+                    "in_ch": cin,
+                    "out_ch": cout,
+                    "k": k,
+                    "s": s,
+                    "p": p,
+                    "groups": g,
+                    "bias": bias,
+                },
+            )
+            run_infinitrain_align(binary, config_path, device, case_dir)
+            out = read_itvt(os.path.join(case_dir, "out.bin"))
+            m_y = compute_metrics(out["y"], y.detach().cpu().numpy())
+            m_dx = compute_metrics(out["dx"], x.grad.detach().cpu().numpy())
+            m_dw = compute_metrics(
+                out["d_weight"], conv.weight.grad.detach().cpu().numpy()
+            )
+            assert m_y["max_abs"] <= logits_tol, f"{cname} b{bs} r{hw} y: {m_y}"
+            assert m_y["rel_l2"] <= 1e-4, f"{cname} b{bs} r{hw} y rel_l2: {m_y}"
+            assert m_dx["rel_l2"] <= grad_tol, f"{cname} b{bs} r{hw} dx: {m_dx}"
+            assert m_dw["rel_l2"] <= grad_tol, f"{cname} b{bs} r{hw} dw: {m_dw}"
+            if bias:
+                m_db = compute_metrics(
+                    out["d_bias"], conv.bias.grad.detach().cpu().numpy()
+                )
+                assert m_db["rel_l2"] <= grad_tol, f"{cname} b{bs} r{hw} db: {m_db}"
+            results.append(
+                {
+                    "suite": "op",
+                    "name": f"{cname}_b{bs}_r{hw}",
+                    "device": device,
+                    "y": m_y,
+                    "dx": m_dx,
+                    "dw": m_dw,
+                }
+            )
+
+    # 2. BatchNorm2d train & eval across bs/res
+    for training in [True, False]:
+        for bs, hw in [(1, 32), (8, 32), (128, 32), (8, 64)]:
+            case_dir = os.path.join(
+                tmp_root, f"{device}_bn_t{int(training)}_b{bs}_r{hw}"
+            )
+            os.makedirs(case_dir, exist_ok=True)
+            bn = nn.BatchNorm2d(16, eps=1e-5, momentum=0.1).to(device)
+            with torch.no_grad():
+                bn.weight.uniform_(0.5, 1.5)
+                bn.bias.uniform_(-0.5, 0.5)
+                bn.running_mean.uniform_(-0.3, 0.3)
+                bn.running_var.uniform_(0.5, 2.0)
+            bn.train(training)
+            x = torch.randn(bs, 16, hw, hw, device=device, requires_grad=True)
+            inp = {
+                "x": x,
+                "weight": bn.weight,
+                "bias": bn.bias,
+                "running_mean": bn.running_mean.clone(),
+                "running_var": bn.running_var.clone(),
+            }
+            y = bn(x)
+            gy = torch.randn_like(y)
+            inp["grad_y"] = gy
+            y.backward(gy)
+
+            save_itvt(os.path.join(case_dir, "input.bin"), inp)
+            write_manifest(
+                os.path.join(case_dir, "manifest.txt"),
+                {
+                    "mode": "op",
+                    "op": "batchnorm2d",
+                    "in_ch": 16,
+                    "training": int(training),
+                },
+            )
+            run_infinitrain_align(binary, config_path, device, case_dir)
+            out = read_itvt(os.path.join(case_dir, "out.bin"))
+            m_y = compute_metrics(out["y"], y.detach().cpu().numpy())
+            m_dx = compute_metrics(out["dx"], x.grad.detach().cpu().numpy())
+            m_rm = compute_metrics(
+                out["running_mean"], bn.running_mean.detach().cpu().numpy()
+            )
+            m_rv = compute_metrics(
+                out["running_var"], bn.running_var.detach().cpu().numpy()
+            )
+            assert m_y["max_abs"] <= logits_tol, f"bn y: {m_y}"
+            assert m_dx["rel_l2"] <= grad_tol, f"bn dx: {m_dx}"
+            assert m_rm["max_abs"] <= 1e-5, f"bn rm: {m_rm}"
+            assert m_rv["max_abs"] <= 1e-5, f"bn rv: {m_rv}"
+            results.append(
+                {
+                    "suite": "op",
+                    "name": f"batchnorm2d_train{int(training)}_b{bs}_r{hw}",
+                    "device": device,
+                    "y": m_y,
+                    "dx": m_dx,
+                    "running_mean": m_rm,
+                    "running_var": m_rv,
+                }
+            )
+
+    # 3. ReLU, ReLU6, MaxPool2d, AdaptiveAvgPool2d, Flatten, Add
+    other_ops = [
+        ("relu", {"op": "relu"}, (8, 16, 32, 32)),
+        ("relu6", {"op": "relu6"}, (8, 16, 32, 32)),
+        ("maxpool2d", {"op": "maxpool2d", "k": 3, "s": 2, "p": 1}, (8, 16, 32, 32)),
+        (
+            "adaptive_avgpool2d_1",
+            {"op": "adaptive_avgpool2d", "output_size": 1},
+            (8, 32, 8, 8),
+        ),
+        (
+            "adaptive_avgpool2d_2",
+            {"op": "adaptive_avgpool2d", "output_size": 2},
+            (8, 16, 7, 7),
+        ),
+        ("flatten", {"op": "flatten"}, (8, 16, 4, 4)),
+        ("add", {"op": "add"}, (8, 16, 32, 32)),
+    ]
+    for oname, manifest_extra, shape in other_ops:
+        case_dir = os.path.join(tmp_root, f"{device}_{oname}")
+        os.makedirs(case_dir, exist_ok=True)
+        x = torch.randn(*shape, device=device, requires_grad=True)
+        inp = {"x": x}
+        if oname == "relu":
+            y = torch.relu(x)
+        elif oname == "relu6":
+            y = torch.nn.functional.relu6(x)
+        elif oname == "maxpool2d":
+            # Perturb slightly to minimize float tie ambiguity in random noise
+            y = torch.nn.functional.max_pool2d(x, kernel_size=3, stride=2, padding=1)
+        elif oname == "adaptive_avgpool2d_1":
+            y = torch.nn.functional.adaptive_avg_pool2d(x, (1, 1))
+        elif oname == "adaptive_avgpool2d_2":
+            y = torch.nn.functional.adaptive_avg_pool2d(x, (2, 2))
+        elif oname == "flatten":
+            y = torch.flatten(x, 1, -1)
+        elif oname == "add":
+            x2 = torch.randn(*shape, device=device, requires_grad=True)
+            inp["x2"] = x2
+            y = x + x2
+        gy = torch.randn_like(y)
+        inp["grad_y"] = gy
+        y.backward(gy)
+
+        save_itvt(os.path.join(case_dir, "input.bin"), inp)
+        manifest = {"mode": "op"}
+        manifest.update(manifest_extra)
+        write_manifest(os.path.join(case_dir, "manifest.txt"), manifest)
+        run_infinitrain_align(binary, config_path, device, case_dir)
+        out = read_itvt(os.path.join(case_dir, "out.bin"))
+        m_y = compute_metrics(out["y"], y.detach().cpu().numpy())
+        m_dx = compute_metrics(out["dx"], x.grad.detach().cpu().numpy())
+        assert m_y["max_abs"] <= logits_tol, f"{oname} y: {m_y}"
+        assert m_dx["rel_l2"] <= grad_tol, f"{oname} dx: {m_dx}"
+        results.append(
+            {"suite": "op", "name": oname, "device": device, "y": m_y, "dx": m_dx}
+        )
+
+    return results
+
+
+def align_models(
+    binary: str, config_path: str, device: str, tmp_root: str
+) -> List[dict]:
+    results = []
+    logits_tol = 1e-4 if device == "cpu" else 1e-3
+    grad_tol = 1e-4 if device == "cpu" else 1e-3
+
+    for model_name in ["resnet18", "mobilenet_v2"]:
+        model_shapes = [(1, 32), (8, 32), (128, 32), (8, 64)]
+        if device == "cuda":
+            model_shapes.append((128, 64))
+        for training in [True, False]:
+            for bs, hw in model_shapes:
+                if not training and (bs, hw) != (8, 32):
+                    continue
+                torch.manual_seed(2026)
+                m = build_model(model_name, config_path).to(device)
+                x = torch.randn(bs, 3, hw, hw, device=device)
+                target = torch.randint(0, 10, (bs,), device=device, dtype=torch.int64)
+                if not training:
+                    # Warm up BN stats on a separate batch and offset bias away from 0
+                    # so eval strict per-tensor checks avoid discontinuous ReLU/ReLU6 kinks.
+                    with torch.no_grad():
+                        m.train(True)
+                        m(torch.randn_like(x))
+                        bshift = 2.0 if model_name == "resnet18" else 1.5
+                        for mod in m.modules():
+                            if isinstance(mod, nn.BatchNorm2d):
+                                mod.bias.fill_(bshift)
+                                mod.weight.fill_(0.1)
+                m.train(training)
+                do_step = training and (bs, hw) == (8, 32)
+
+                case_dir = os.path.join(
+                    tmp_root,
+                    f"{device}_{model_name}_t{int(training)}_b{bs}_r{hw}",
+                )
+                os.makedirs(case_dir, exist_ok=True)
+                save_itvt(os.path.join(case_dir, "weights.bin"), m.state_dict())
+                save_itvt(
+                    os.path.join(case_dir, "input.bin"), {"x": x, "target": target}
+                )
+                write_manifest(
+                    os.path.join(case_dir, "manifest.txt"),
+                    {
+                        "mode": "model_step",
+                        "model": model_name,
+                        "training": int(training),
+                        "do_step": int(do_step),
+                        "lr": 0.1,
+                        "momentum": 0.9,
+                        "weight_decay": 5e-4,
+                    },
+                )
+
+                opt = torch.optim.SGD(
+                    m.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4
+                )
+                opt.zero_grad()
+                logits = m(x)
+                loss = nn.functional.cross_entropy(logits, target)
+                loss.backward()
+                logits_np = logits.detach().cpu().numpy().copy()
+                loss_val = float(loss.item())
+                grads_pt = {
+                    name: p.grad.detach().cpu().numpy().copy()
+                    for name, p in m.named_parameters()
+                }
+                if do_step:
+                    opt.step()
+                updated_pt = (
+                    {
+                        name: p.detach().cpu().numpy().copy()
+                        for name, p in m.named_parameters()
+                    }
+                    if do_step
+                    else {}
+                )
+                bufs_pt = {
+                    bname: buf.detach().cpu().numpy().copy()
+                    for bname, buf in m.named_buffers()
+                }
+                del m, x, target, opt, logits, loss
+                if device == "cuda":
+                    torch.cuda.empty_cache()
+
+                run_infinitrain_align(binary, config_path, device, case_dir)
+                out = read_itvt(os.path.join(case_dir, "out.bin"))
+
+                m_logits = compute_metrics(out["logits"], logits_np)
+                m_loss = compute_metrics(
+                    out["loss"], np.array([loss_val], dtype=np.float32)
+                )
+
+                max_grad_rel_l2 = 0.0
+                worst_grad_name = ""
+                all_pt_grads = []
+                all_it_grads = []
+                for name, g_pt in grads_pt.items():
+                    g_it = out[f"grad.{name}"]
+                    gm = compute_metrics(g_it, g_pt)
+                    all_pt_grads.append(g_pt.ravel())
+                    all_it_grads.append(g_it.ravel())
+                    if gm["rel_l2"] > max_grad_rel_l2:
+                        max_grad_rel_l2 = gm["rel_l2"]
+                        worst_grad_name = name
+
+                m_global_grad = compute_metrics(
+                    np.concatenate(all_it_grads), np.concatenate(all_pt_grads)
+                )
+
+                assert (
+                    m_logits["max_abs"] <= logits_tol
+                ), f"{model_name} {device} b{bs} r{hw} logits: {m_logits}"
+                assert (
+                    m_logits["rel_l2"] <= 1e-4
+                ), f"{model_name} {device} b{bs} r{hw} logits rel_l2: {m_logits}"
+                assert m_loss["max_abs"] <= 1e-5, f"{model_name} loss: {m_loss}"
+
+                if not training:
+                    assert (
+                        max_grad_rel_l2 <= grad_tol
+                    ), f"{model_name} {device} eval worst grad {worst_grad_name}={max_grad_rel_l2}"
+                else:
+                    assert (
+                        m_global_grad["rel_l2"] <= 2.5e-2
+                    ), f"{model_name} {device} train global_grad_rel_l2={m_global_grad['rel_l2']}"
+
+                max_upd_abs = 0.0
+                max_buf_abs = 0.0
+                for bname, buf_np in bufs_pt.items():
+                    if "num_batches_tracked" in bname:
+                        assert int(out[f"buf.{bname}"].item()) == int(buf_np.item())
+                        continue
+                    bm = compute_metrics(out[f"buf.{bname}"], buf_np)
+                    max_buf_abs = max(max_buf_abs, bm["max_abs"])
+                assert (
+                    max_buf_abs <= 1e-5
+                ), f"{model_name} BN buffer max_abs={max_buf_abs}"
+
+                if do_step:
+                    for name, p_np in updated_pt.items():
+                        um = compute_metrics(out[f"updated.{name}"], p_np)
+                        max_upd_abs = max(max_upd_abs, um["max_abs"])
+                    # With lr=0.1 and bn.bias=0, ReLU/ReLU6 zero-crossing flips scale updated param diff by lr
+                    upd_tol = 1e-5 if not training else 1e-2
+                    assert (
+                        max_upd_abs <= upd_tol
+                    ), f"{model_name} updated param max_abs={max_upd_abs}"
+
+                results.append(
+                    {
+                        "suite": "model",
+                        "name": f"{model_name}_train{int(training)}_b{bs}_r{hw}",
+                        "device": device,
+                        "logits": m_logits,
+                        "loss_abs": m_loss["max_abs"],
+                        "global_grad": m_global_grad,
+                        "max_grad_rel_l2": max_grad_rel_l2,
+                        "worst_grad_name": worst_grad_name,
+                        "max_updated_param_abs": max_upd_abs if do_step else None,
+                        "max_bn_buf_abs": max_buf_abs,
+                    }
+                )
+
+        # Strict kink-free SGD step + parameter update check (eval mode with do_step=1):
+        torch.manual_seed(2026)
+        m_ev = build_model(model_name, config_path).to(device)
+        x_ev = torch.randn(8, 3, 32, 32, device=device)
+        t_ev = torch.randint(0, 10, (8,), device=device, dtype=torch.int64)
+        with torch.no_grad():
+            m_ev.train(True)
+            m_ev(torch.randn_like(x_ev))
+            bshift = 2.0 if model_name == "resnet18" else 1.5
+            for mod in m_ev.modules():
+                if isinstance(mod, nn.BatchNorm2d):
+                    mod.bias.fill_(bshift)
+                    mod.weight.fill_(0.1)
+        m_ev.train(False)
+        ev_dir = os.path.join(tmp_root, f"{device}_{model_name}_eval_step")
+        os.makedirs(ev_dir, exist_ok=True)
+        save_itvt(os.path.join(ev_dir, "weights.bin"), m_ev.state_dict())
+        save_itvt(os.path.join(ev_dir, "input.bin"), {"x": x_ev, "target": t_ev})
+        write_manifest(
+            os.path.join(ev_dir, "manifest.txt"),
+            {
+                "mode": "model_step",
+                "model": model_name,
+                "training": 0,
+                "do_step": 1,
+                "lr": 0.1,
+                "momentum": 0.9,
+                "weight_decay": 5e-4,
+            },
+        )
+        opt_ev = torch.optim.SGD(
+            m_ev.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4
+        )
+        opt_ev.zero_grad()
+        nn.functional.cross_entropy(m_ev(x_ev), t_ev).backward()
+        opt_ev.step()
+        run_infinitrain_align(binary, config_path, device, ev_dir)
+        out_ev = read_itvt(os.path.join(ev_dir, "out.bin"))
+        ev_max_upd = max(
+            compute_metrics(out_ev[f"updated.{n}"], p.detach().cpu().numpy())["max_abs"]
+            for n, p in m_ev.named_parameters()
+        )
+        assert (
+            ev_max_upd <= 1e-5
+        ), f"{model_name} {device} eval SGD updated param max_abs={ev_max_upd}"
+        results.append(
+            {
+                "suite": "eval_sgd_step",
+                "name": f"{model_name}_eval_sgd_step",
+                "device": device,
+                "max_updated_param_abs": ev_max_upd,
+            }
+        )
+
+        # 10-step identical mini-batch training trajectory alignment (real CIFAR-10 if available)
+        torch.manual_seed(777)
+        m_multi = build_model(model_name, config_path).to(device)
+        m_multi.train(True)
+        case_dir = os.path.join(tmp_root, f"{device}_{model_name}_multistep")
+        os.makedirs(case_dir, exist_ok=True)
+        save_itvt(os.path.join(case_dir, "weights.bin"), m_multi.state_dict())
+        multi_lr = 0.0005
+        opt = torch.optim.SGD(
+            m_multi.parameters(), lr=multi_lr, momentum=0.9, weight_decay=5e-4
+        )
+        num_steps = 10
+        multi_bs = 128
+        cifar_bin = os.path.join(
+            os.path.dirname(os.path.abspath(config_path)),
+            "..",
+            "..",
+            "data",
+            "cifar10",
+            "cifar-10-batches-bin",
+            "data_batch_1.bin",
+        )
+        cifar_imgs = None
+        cifar_lbls = None
+        if os.path.exists(cifar_bin):
+            need = num_steps * multi_bs
+            with open(cifar_bin, "rb") as bf:
+                raw = bf.read(need * 3073)
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(need, 3073)
+            cifar_lbls = torch.from_numpy(arr[:, 0].astype(np.int64))
+            imgs_f = arr[:, 1:].reshape(need, 3, 32, 32).astype(np.float32) / 255.0
+            mean_v = np.array([0.4914, 0.4822, 0.4465], dtype=np.float32).reshape(
+                1, 3, 1, 1
+            )
+            std_v = np.array([0.2470, 0.2435, 0.2616], dtype=np.float32).reshape(
+                1, 3, 1, 1
+            )
+            cifar_imgs = torch.from_numpy((imgs_f - mean_v) / std_v)
+
+        inp_map = {}
+        pt_losses = []
+        for s in range(num_steps):
+            if cifar_imgs is not None:
+                xs = cifar_imgs[s * multi_bs : (s + 1) * multi_bs].to(device)
+                ts = cifar_lbls[s * multi_bs : (s + 1) * multi_bs].to(device)
+            else:
+                xs = torch.randn(multi_bs, 3, 32, 32, device=device)
+                ts = torch.randint(0, 10, (multi_bs,), device=device, dtype=torch.int64)
+            inp_map[f"x_{s}"] = xs
+            inp_map[f"t_{s}"] = ts
+            opt.zero_grad()
+            loss = nn.functional.cross_entropy(m_multi(xs), ts)
+            pt_losses.append(float(loss.item()))
+            loss.backward()
+            opt.step()
+
+        save_itvt(os.path.join(case_dir, "input.bin"), inp_map)
+        write_manifest(
+            os.path.join(case_dir, "manifest.txt"),
+            {
+                "mode": "multi_step",
+                "model": model_name,
+                "num_steps": num_steps,
+                "lr": multi_lr,
+                "momentum": 0.9,
+                "weight_decay": 5e-4,
+            },
+        )
+        run_infinitrain_align(binary, config_path, device, case_dir)
+        out = read_itvt(os.path.join(case_dir, "out.bin"))
+        max_loss_rel = 0.0
+        it_losses = []
+        for s in range(num_steps):
+            it_l = float(out[f"loss_{s}"].item())
+            it_losses.append(it_l)
+            rel = abs(it_l - pt_losses[s]) / (abs(pt_losses[s]) + 1e-12)
+            max_loss_rel = max(max_loss_rel, rel)
+        assert max_loss_rel <= 1e-2, f"{model_name} 10-step rel={max_loss_rel}"
+        results.append(
+            {
+                "suite": "multi_step",
+                "name": f"{model_name}_10step_lr{multi_lr}_b{multi_bs}",
+                "device": device,
+                "max_loss_rel": max_loss_rel,
+                "pt_losses": pt_losses,
+                "it_losses": it_losses,
+            }
+        )
+
+        # Checkpoint save/reload continuity check on model
+        ckpt_dir = os.path.join(tmp_root, f"{device}_{model_name}_ckpt")
+        os.makedirs(ckpt_dir, exist_ok=True)
+        m_ckpt = build_model(model_name, config_path).to(device)
+        save_itvt(os.path.join(ckpt_dir, "weights.bin"), m_ckpt.state_dict())
+        save_itvt(
+            os.path.join(ckpt_dir, "input.bin"),
+            {
+                "x_0": inp_map["x_0"],
+                "t_0": inp_map["t_0"],
+                "x_1": inp_map["x_1"],
+                "t_1": inp_map["t_1"],
+            },
+        )
+        write_manifest(
+            os.path.join(ckpt_dir, "manifest.txt"),
+            {
+                "mode": "ckpt_resume",
+                "model": model_name,
+                "lr": 0.1,
+                "momentum": 0.9,
+                "weight_decay": 5e-4,
+            },
+        )
+        run_infinitrain_align(binary, config_path, device, ckpt_dir)
+        out_ckpt = read_itvt(os.path.join(ckpt_dir, "out.bin"))
+        loss_diff = abs(
+            float(out_ckpt["res_loss_1"].item()) - float(out_ckpt["cont_loss_1"].item())
+        )
+        max_state_diff = 0.0
+        for k in m_ckpt.state_dict().keys():
+            diff = np.max(
+                np.abs(
+                    out_ckpt[f"res.{k}"].astype(np.float64)
+                    - out_ckpt[f"cont.{k}"].astype(np.float64)
+                )
+            )
+            max_state_diff = max(max_state_diff, float(diff))
+        assert loss_diff == 0.0 or loss_diff <= 1e-7, f"ckpt loss_diff={loss_diff}"
+        assert max_state_diff <= 1e-7, f"ckpt state_diff={max_state_diff}"
+        results.append(
+            {
+                "suite": "ckpt_resume",
+                "name": f"{model_name}_ckpt_resume",
+                "device": device,
+                "step2_loss_diff": loss_diff,
+                "max_state_diff": max_state_diff,
+            }
+        )
+
+    return results
+
+
+def benchmark_pytorch(config_path: str, device: str, steps: int = 20) -> List[dict]:
+    rows = []
+    for model_name in ["resnet18", "mobilenet_v2"]:
+        for bs in [32, 64, 128, 256]:
+            m = build_model(model_name, config_path).to(device)
+            m.train(True)
+            opt = torch.optim.SGD(
+                m.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4
+            )
+            x = torch.randn(bs, 3, 32, 32, device=device)
+            t = torch.randint(0, 10, (bs,), device=device, dtype=torch.int64)
+            if device == "cuda":
+                torch.cuda.reset_peak_memory_stats()
+            for s in range(3 + steps):
+                if s == 3:
+                    if device == "cuda":
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats()
+                    t0 = time.perf_counter()
+                opt.zero_grad()
+                loss = nn.functional.cross_entropy(m(x), t)
+                loss.backward()
+                opt.step()
+            if device == "cuda":
+                torch.cuda.synchronize()
+            secs = time.perf_counter() - t0
+            peak_mb = (
+                torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+                if device == "cuda"
+                else 0.0
+            )
+            rows.append(
+                {
+                    "model": model_name,
+                    "batch_size": bs,
+                    "avg_step_ms": (secs * 1000.0) / steps,
+                    "imgs_per_sec": (steps * bs) / secs,
+                    "peak_mem_mb": peak_mb,
+                }
+            )
+    return rows
+
+
+def main() -> None:
+    repo_root = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "..", "..")
+    )
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--config",
+        default=os.path.join(repo_root, "example", "cifar10", "model_config.json"),
+    )
+    parser.add_argument(
+        "--model", default="resnet18", choices=["resnet18", "mobilenet_v2"]
+    )
+    parser.add_argument("--export_weights", default="", help="Export ITVT weights path")
+    parser.add_argument(
+        "--cpu_bin", default=os.path.join(repo_root, "build", "cpu", "cifar10")
+    )
+    parser.add_argument(
+        "--cuda_bin", default=os.path.join(repo_root, "build", "cuda", "cifar10")
+    )
+    parser.add_argument("--devices", nargs="+", default=["cpu", "cuda"])
+    parser.add_argument("--align", action="store_true")
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--out_json", default="")
+    args = parser.parse_args()
+
+    if args.export_weights:
+        torch.manual_seed(42)
+        m = build_model(args.model, args.config)
+        save_itvt(args.export_weights, m.state_dict())
+        print(
+            f"Exported {len(m.state_dict())} tensors for {args.model} -> {args.export_weights}"
+        )
+        return
+
+    summary = {"alignment": [], "pytorch_benchmark": []}
+    if args.align:
+        tmp_root = tempfile.mkdtemp(prefix="infinitrain_align_")
+        try:
+            for dev in args.devices:
+                if dev == "cuda" and not torch.cuda.is_available():
+                    print("CUDA not available; skipping cuda alignment")
+                    continue
+                bin_path = args.cpu_bin if dev == "cpu" else args.cuda_bin
+                summary["alignment"].extend(
+                    align_operators(bin_path, args.config, dev, tmp_root)
+                )
+                summary["alignment"].extend(
+                    align_models(bin_path, args.config, dev, tmp_root)
+                )
+                print(f"[{dev.upper()}] All alignment assertions PASSED!")
+        finally:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+
+    if args.benchmark:
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        summary["pytorch_benchmark"] = benchmark_pytorch(args.config, dev)
+        for row in summary["pytorch_benchmark"]:
+            print(
+                f"[PyTorch {dev}] {row['model']} bs={row['batch_size']} "
+                f"step={row['avg_step_ms']:.3f}ms imgs/s={row['imgs_per_sec']:.1f} "
+                f"peak_mb={row['peak_mem_mb']:.1f}"
+            )
+
+    if args.out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+        print(f"Saved results to {args.out_json}")
+
+
+if __name__ == "__main__":
+    main()

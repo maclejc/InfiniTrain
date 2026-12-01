@@ -1,0 +1,37 @@
+{
+  "dataset": {
+    "name": "cifar10",
+    "num_classes": 10,
+    "image_size": 32,
+    "in_channels": 3,
+    "mean": [0.4914, 0.4822, 0.4465],
+    "std": [0.2470, 0.2435, 0.2616]
+  },
+  "resnet18": {
+    "cifar_stem": true,
+    "stem_channels": 64,
+    "stages": [
+      {"out_channels": 64, "blocks": 2, "stride": 1},
+      {"out_channels": 128, "blocks": 2, "stride": 2},
+      {"out_channels": 256, "blocks": 2, "stride": 2},
+      {"out_channels": 512, "blocks": 2, "stride": 2}
+    ],
+    "num_classes": 10
+  },
+  "mobilenet_v2": {
+    "cifar_stem": true,
+    "width_mult": 1.0,
+    "initial_channels": 32,
+    "last_channels": 1280,
+    "inverted_residual_setting": [
+      {"t": 1, "c": 16, "n": 1, "s": 1},
+      {"t": 6, "c": 24, "n": 2, "s": 1},
+      {"t": 6, "c": 32, "n": 3, "s": 2},
+      {"t": 6, "c": 64, "n": 4, "s": 2},
+      {"t": 6, "c": 96, "n": 3, "s": 1},
+      {"t": 6, "c": 160, "n": 3, "s": 2},
+      {"t": 6, "c": 320, "n": 1, "s": 1}
+    ],
+    "num_classes": 10
+  }
+}

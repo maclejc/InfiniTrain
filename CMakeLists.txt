@@ -115,7 +115,14 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    set(_infini_train_cuda_archs "${CMAKE_CUDA_ARCHITECTURES}")
+  elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+    set(_infini_train_cuda_archs "75;80;90;120")
+  else()
+    set(_infini_train_cuda_archs "75;80;90")
+  endif()
+  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "${_infini_train_cuda_archs}")
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -130,7 +137,8 @@ if(USE_CUDA)
     list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
     find_package(NCCL REQUIRED)
     add_compile_definitions(USE_NCCL=1)
-    target_link_libraries(infini_train_cuda_kernels PUBLIC nccl)
+    target_include_directories(infini_train_cuda_kernels PUBLIC ${NCCL_INCLUDE_DIRS})
+    target_link_libraries(infini_train_cuda_kernels PUBLIC ${NCCL_LIBRARIES})
   endif()
 endif()
 
@@ -168,7 +176,8 @@ if(USE_CUDA)
   if(USE_NCCL)
     # If your core library code also directly references NCCL symbols (not only kernels),
     # keep this. Otherwise it's harmless.
-    target_link_libraries(infini_train PUBLIC nccl)
+    target_include_directories(infini_train PUBLIC ${NCCL_INCLUDE_DIRS})
+    target_link_libraries(infini_train PUBLIC ${NCCL_LIBRARIES})
   endif()
 endif()
 
@@ -233,6 +242,13 @@ unset(_infini_train_executable_archives)
 # ------------------------------------------------------------------------------
 
 if(PROJECT_IS_TOP_LEVEL)
+add_executable(cifar10
+  example/cifar10/main.cc
+  example/cifar10/dataset.cc
+  example/cifar10/models.cc
+)
+link_infini_train_exe(cifar10)
+
 add_executable(mnist
   example/mnist/main.cc
   example/mnist/dataset.cc

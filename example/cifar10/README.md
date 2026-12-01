@@ -1,0 +1,108 @@
+# InfiniTrain CIFAR-10 Vision Training & PyTorch Alignment
+
+This directory provides end-to-end convolutional vision model training (`ResNet-18` and `MobileNetV2`), PyTorch numerical alignment, checkpointing, BF16 autocast mixed precision, and 2-GPU DistributedDataParallel (DDP) support on InfiniTrain.
+
+## 1. Environment & Build
+
+- Tested toolchain: GCC 13.4, CMake 4.x, CUDA Toolkit 12.8, NCCL 2.30, Python 3.12 + PyTorch 2.11+cu128.
+- Blackwell (`sm_120`, e.g., RTX 5090 / RTX 5060) is included automatically in the root `CMakeLists.txt` default `CMAKE_CUDA_ARCHITECTURES` when CUDA >= 12.8 is detected, and can also be overridden explicitly:
+
+```bash
+# CPU build + tests
+cmake -S . -B build/cpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_TEST=ON -DUSE_CUDA=OFF -DUSE_NCCL=OFF
+cmake --build build/cpu -j 12 --target cifar10 test_vision_cpu
+
+# CUDA + NCCL build + tests (set CMAKE_CUDA_ARCHITECTURES for your GPU, e.g. 120 for RTX 5090/5060)
+cmake -S . -B build/cuda -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_TEST=ON -DUSE_CUDA=ON -DUSE_NCCL=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build/cuda -j 12 --target cifar10 test_vision_cuda
+```
+
+## 2. CIFAR-10 Dataset Preparation
+
+Place the official CIFAR-10 C binary distribution files under `data/cifar10/cifar-10-batches-bin/` (containing `data_batch_1.bin` .. `data_batch_5.bin`, `test_batch.bin`, and `batches.meta.txt`):
+
+```bash
+mkdir -p data/cifar10
+curl -L https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz -o data/cifar10/cifar-10-binary.tar.gz
+tar -xzf data/cifar10/cifar-10-binary.tar.gz -C data/cifar10
+```
+
+## 3. Single-Source Model Definition
+
+Both C++ (`example/cifar10/models.{h,cc}`) and Python (`example/cifar10/scripts/export_and_align.py`) construct `ResNet-18` (CIFAR `3x3 stride=1` stem) and `MobileNetV2` (`width_mult=1.0`, CIFAR `stride=1` stem) from the shared schema in [`model_config.json`](model_config.json).
+
+## 4. Training, Checkpointing, Autocast & DDP Commands
+
+### Baseline 20-Epoch FP32 Training (CUDA)
+
+```bash
+# ResNet-18
+./build/cuda/cifar10 --model=resnet18 --device=cuda --dtype=float32 \
+  --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
+  --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 \
+  --augment=true --seed=42 --save=checkpoints/resnet18 --save_epoch=10
+
+# MobileNetV2
+./build/cuda/cifar10 --model=mobilenet_v2 --device=cuda --dtype=float32 \
+  --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
+  --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 \
+  --augment=true --seed=42
+```
+
+### Checkpoint Resume
+
+```bash
+./build/cuda/cifar10 --model=resnet18 --device=cuda --dtype=float32 \
+  --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
+  --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 \
+  --augment=true --load=checkpoints/resnet18/epoch_10
+```
+
+### BF16 Autocast Mixed Precision
+
+```bash
+./build/cuda/cifar10 --model=resnet18 --device=cuda --dtype=bfloat16 \
+  --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
+  --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 \
+  --augment=true
+```
+
+### CPU Execution & Verification
+
+```bash
+./build/cpu/cifar10 --model=resnet18 --device=cpu \
+  --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
+  --batch_size=16 --epochs=1 --max_steps=3 --log_interval=1
+```
+
+### 2-GPU DDP & Shard Verification
+
+```bash
+# Verify non-overlapping full-coverage shards and 2-shard averaged gradient equivalence
+./build/cuda/cifar10 --verify_shards --model=resnet18 --device=cuda \
+  --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json
+
+# Launch 2-GPU NCCL DDP training on a 2-GPU host
+./build/cuda/cifar10 --model=resnet18 --device=cuda --nthread_per_process=2 \
+  --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
+  --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 --augment=true
+```
+
+## 5. PyTorch Numerical Alignment, Weight Export & Kernel Comparison
+
+```bash
+# Full CPU & CUDA numerical alignment suite vs PyTorch (with TF32 disabled)
+python3 example/cifar10/scripts/export_and_align.py --align --devices cpu cuda
+
+# Export PyTorch weights (.bin ITVT) and evaluate in InfiniTrain
+python3 example/cifar10/scripts/export_and_align.py --model=resnet18 --export_weights=/tmp/resnet18.bin
+./build/cuda/cifar10 --model=resnet18 --device=cuda --eval_only --load=/tmp/resnet18.bin \
+  --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json
+
+# Compare custom naive Conv2d kernel vs default im2col + cuBLAS GEMM
+INFINITRAIN_CONV2D_ALGO=naive ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
+INFINITRAIN_CONV2D_ALGO=gemm  ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
+```
