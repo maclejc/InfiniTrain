@@ -150,23 +150,35 @@ float ScalarLoss(const std::shared_ptr<Tensor> &loss_tensor) {
 }
 
 void SaveExtraState(const std::filesystem::path &ckpt_dir, int64_t next_epoch,
-                    int64_t global_step, const CIFAR10Dataset &ds) {
+                    int64_t global_step, const CIFAR10Dataset &ds,
+                    int ddp_rank = 0) {
   std::filesystem::create_directories(ckpt_dir);
-  std::ofstream ofs(ckpt_dir / "cifar10_extra_state.txt");
-  CHECK(ofs.is_open());
-  ofs << next_epoch << "\n"
-      << global_step << "\n"
-      << ds.RNGStateString() << "\n";
-  const auto &order = ds.Order();
-  ofs << order.size() << "\n";
-  for (size_t i = 0; i < order.size(); ++i) {
-    ofs << order[i] << (i + 1 == order.size() ? '\n' : ' ');
+  const auto write_one = [&](const std::filesystem::path &p) {
+    std::ofstream ofs(p);
+    CHECK(ofs.is_open());
+    ofs << next_epoch << "\n"
+        << global_step << "\n"
+        << ds.RNGStateString() << "\n";
+    const auto &order = ds.Order();
+    ofs << order.size() << "\n";
+    for (size_t i = 0; i < order.size(); ++i) {
+      ofs << order[i] << (i + 1 == order.size() ? '\n' : ' ');
+    }
+  };
+  write_one(ckpt_dir / std::format("cifar10_extra_state_rank{}.txt", ddp_rank));
+  if (ddp_rank == 0) {
+    write_one(ckpt_dir / "cifar10_extra_state.txt");
   }
 }
 
 void LoadExtraState(const std::filesystem::path &ckpt_dir, int64_t &next_epoch,
-                    int64_t &global_step, CIFAR10Dataset &ds) {
-  const auto extra_path = ckpt_dir / "cifar10_extra_state.txt";
+                    int64_t &global_step, CIFAR10Dataset &ds,
+                    int ddp_rank = 0) {
+  auto extra_path =
+      ckpt_dir / std::format("cifar10_extra_state_rank{}.txt", ddp_rank);
+  if (!std::filesystem::exists(extra_path)) {
+    extra_path = ckpt_dir / "cifar10_extra_state.txt";
+  }
   if (!std::filesystem::exists(extra_path)) {
     return;
   }
@@ -640,11 +652,14 @@ void TrainWorker(const parallel::Rank &rank) {
     TrainerState state;
     Checkpoint::Load(FLAGS_load, *model, optimizer.get(), state,
                      scheduler.get());
-    LoadExtraState(FLAGS_load, start_epoch, global_step, *train_dataset);
-    LOG(INFO) << "Resumed checkpoint from " << FLAGS_load
-              << " | next_epoch=" << start_epoch
-              << " | global_step=" << global_step
-              << " | lr=" << scheduler->learning_rate();
+    LoadExtraState(FLAGS_load, start_epoch, global_step, *train_dataset,
+                   ddp_rank);
+    if (rank.IsMainRank()) {
+      LOG(INFO) << "Resumed checkpoint from " << FLAGS_load
+                << " | next_epoch=" << start_epoch
+                << " | global_step=" << global_step
+                << " | lr=" << scheduler->learning_rate();
+    }
   }
 
   nn::CrossEntropyLoss criterion;
@@ -669,7 +684,7 @@ void TrainWorker(const parallel::Rank &rank) {
               ->To(device));
       auto y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
       infini_train::AutocastGuard autocast_guard(device.type(), dtype);
-      auto logits = model->Forward({x})[0];
+      auto logits = (*model)({x})[0];
       auto loss = criterion.Forward({logits, y})[0];
       autocast_guard.Disable();
       loss_sum += static_cast<double>(ScalarLoss(loss)) * b;
@@ -714,8 +729,9 @@ void TrainWorker(const parallel::Rank &rank) {
 
   if (FLAGS_bench_steps > 0) {
     model->Train(true);
-    DataLoader bench_loader(train_dataset,
-                            static_cast<size_t>(FLAGS_batch_size));
+    DistributedDataLoader bench_loader(
+        train_dataset, static_cast<size_t>(FLAGS_batch_size),
+        static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size));
     auto it = bench_loader.begin();
     const int64_t warmup = 3;
     std::chrono::high_resolution_clock::time_point t_start;
@@ -740,25 +756,31 @@ void TrainWorker(const parallel::Rank &rank) {
       auto y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
       optimizer->ZeroGrad();
       infini_train::AutocastGuard autocast_guard(device.type(), dtype);
-      auto logits = model->Forward({x})[0];
+      auto logits = (*model)({x})[0];
       auto loss = criterion.Forward({logits, y})[0];
       autocast_guard.Disable();
       loss->Backward();
+      parallel::FinalizeModelGrads({model});
       optimizer->Step();
     }
     impl->SynchronizeDevice(device);
     const auto t_end = std::chrono::high_resolution_clock::now();
     const double secs = std::chrono::duration<double>(t_end - t_start).count();
     const double imgs_per_sec =
-        static_cast<double>(FLAGS_bench_steps * FLAGS_batch_size) / secs;
+        static_cast<double>(FLAGS_bench_steps * FLAGS_batch_size *
+                            ddp_world_size) /
+        secs;
     auto [used_mb, reserved_mb] = impl->GetMemPoolPeakMB(device);
-    LOG(INFO) << std::format(
-        "[Benchmark] model={} | device={} | dtype={} | bs={} | steps={} | "
-        "avg_step_ms={:.3f} | imgs/s={:.1f} | peak_used_mb={} | "
-        "peak_reserved_mb={}",
-        FLAGS_model, FLAGS_device, FLAGS_dtype, FLAGS_batch_size,
-        FLAGS_bench_steps, (secs * 1000.0) / FLAGS_bench_steps, imgs_per_sec,
-        used_mb, reserved_mb);
+    if (rank.IsMainRank()) {
+      LOG(INFO) << std::format(
+          "[Benchmark] model={} | device={} | dtype={} | dp={} | bs={} | "
+          "steps={} | avg_step_ms={:.3f} | imgs/s={:.1f} | peak_used_mb={} | "
+          "peak_reserved_mb={}",
+          FLAGS_model, FLAGS_device, FLAGS_dtype, ddp_world_size,
+          FLAGS_batch_size, FLAGS_bench_steps,
+          (secs * 1000.0) / FLAGS_bench_steps, imgs_per_sec, used_mb,
+          reserved_mb);
+    }
     return;
   }
 
@@ -792,10 +814,11 @@ void TrainWorker(const parallel::Rank &rank) {
 
       optimizer->ZeroGrad();
       infini_train::AutocastGuard autocast_guard(device.type(), dtype);
-      auto logits = model->Forward({x})[0];
+      auto logits = (*model)({x})[0];
       auto loss = criterion.Forward({logits, y})[0];
       autocast_guard.Disable();
       loss->Backward();
+      parallel::FinalizeModelGrads({model});
       optimizer->Step();
 
       float lossf = ScalarLoss(loss);
@@ -869,9 +892,8 @@ void TrainWorker(const parallel::Rank &rank) {
                         .ddp_size = ddp_world_size};
         Checkpoint::Save(ckpt_dir, *model, optimizer.get(), st,
                          scheduler.get());
-        if (rank.IsMainRank()) {
-          SaveExtraState(ckpt_dir, epoch + 1, global_step, *train_dataset);
-        }
+        SaveExtraState(ckpt_dir, epoch + 1, global_step, *train_dataset,
+                       ddp_rank);
       }
     }
 
@@ -892,9 +914,8 @@ void TrainWorker(const parallel::Rank &rank) {
                       .ddp_size = ddp_world_size};
       Checkpoint::Save(FLAGS_save, *model, optimizer.get(), st,
                        scheduler.get());
-      if (rank.IsMainRank()) {
-        SaveExtraState(FLAGS_save, FLAGS_epochs, global_step, *train_dataset);
-      }
+      SaveExtraState(FLAGS_save, FLAGS_epochs, global_step, *train_dataset,
+                     ddp_rank);
     }
   }
 
