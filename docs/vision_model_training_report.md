@@ -1,8 +1,9 @@
 # InfiniTrain 小型视觉模型训练支持技术报告
 
 > 对应赛题：2026 秋季人工智能大赛 · 训练系统赛道 2-2《InfiniTrain 小型视觉模型训练支持》  
-> 开发分支：`2026-fall-dev-T2-2-2`  
-> 硬件与软件基线：WSL2 (Linux) + GCC 13.4.0 + CMake 4.5.1 + CUDA 12.8.2 (`sm_120`, NVIDIA GeForce RTX 5060 Laptop GPU 8 GB) + NCCL 2.30.7 + PyTorch 2.11.0+cu128
+> 开发分支：`2026-fall-maclejc-T2-2-2`  
+> 目标验收双卡平台：Ubuntu 24.04 + GCC 13.3.0 + CUDA 12.8 (`V12.8.93`, `sm_120`) + **2 × NVIDIA GeForce RTX 5090 (32 GB × 2)** + Driver 610.43.02 + NCCL + PyTorch 2.6.0+nv25.01  
+> 本地开发与验证平台：WSL2 (Linux) + GCC 13.4.0 + CMake 4.5.1 + CUDA 12.8.2 (`sm_120`, NVIDIA GeForce RTX 5060 Laptop GPU 8 GB) + NCCL 2.30.7 + PyTorch 2.11.0+cu128
 
 ---
 
@@ -218,12 +219,15 @@
 
 ### 3.2 CIFAR-10 端到端训练与精度结果
 
-配置：`batch_size=128`、`epochs=20`、FP32、`SGD(lr=0.1, momentum=0.9, weight_decay=5e-4)`、`CosineAnnealingLR(T_max=20)`、基线数据增广（`RandomCrop(32, pad=4)` + `RandomHorizontalFlip(0.5)` + `Normalize`）。
+配置：全局有效 `batch_size=128`（单卡 `bs=128`；双卡 DDP 每卡 `bs=64, dp=2`）、`epochs=20`、`SGD(lr=0.1, momentum=0.9, weight_decay=5e-4)`、`CosineAnnealingLR(T_max=20)`、基线数据增广（`RandomCrop(32, pad=4)` + `RandomHorizontalFlip(0.5)` + `Normalize`）。
 
-| 模型 | 设备 | 最终 Train Loss | 最终 Test Loss | **最终 Test Acc** | 验收门槛 | 稳态训练吞吐 | 峰值显存 (`used` / `reserved`) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **ResNet-18** | CUDA | 0.1347 | 0.3036 | **90.10%** | `>= 80%` (**超出 +10.1%**) | 505–563 imgs/s | 1286 MB / 2272 MB |
-| **MobileNetV2** | CUDA | 0.1414 | 0.2957 | **90.16%** | `>= 70%` (**超出 +20.2%**) | 789–819 imgs/s | 2464 MB / 2688 MB |
+| 模型 | 硬件与并行模式 | 精度模式 | 最终 Train Loss | 最终 Test Loss | **最终 Test Acc** | 验收门槛 | 稳态训练吞吐 | 每卡峰值显存 (`used` / `reserved`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **ResNet-18** | **2 × RTX 5090 (NCCL DDP)** | FP32 | 0.1548 | 0.3290 | **89.06%** | `>= 80%` (**+9.06%**) | **5931.1 imgs/s** | 730 MB / 1056 MB |
+| **MobileNetV2** | **2 × RTX 5090 (NCCL DDP)** | FP32 | 0.1511 | 0.2888 | **90.13%** | `>= 70%` (**+20.13%**) | **7726.4 imgs/s** | 1286 MB / 1408 MB |
+| **ResNet-18** | 1 × RTX 5060 (单卡) | FP32 | 0.1347 | 0.3036 | **90.10%** | `>= 80%` (**+10.10%**) | 505–563 imgs/s | 1286 MB / 2272 MB |
+| **ResNet-18** | 1 × RTX 5060 (单卡) | BF16 | 0.1408 | 0.3306 | **88.95%** | `>= 80%` (**+8.95%**) | 652–769 imgs/s | 1029 MB / 1600 MB |
+| **MobileNetV2** | 1 × RTX 5060 (单卡) | FP32 | 0.1414 | 0.2957 | **90.16%** | `>= 70%` (**+20.16%**) | 789–819 imgs/s | 2464 MB / 2688 MB |
 
 **20-Epoch 关键节点收敛轨迹**：
 
@@ -243,9 +247,22 @@
 
 ---
 
-### 3.3 同配置 PyTorch 吞吐与显存峰值对比（RTX 5060, `allow_tf32=False`）
+### 3.3 同配置 PyTorch 单卡吞吐与显存峰值对比（`allow_tf32=False`）
 
-Benchmark 方法：3 步预热 + 20–30 步设备同步计时（FP32，禁止 TF32；使用独立测量避免前序长时间内核降频）：
+#### (A) 赛题目标平台：单卡 NVIDIA GeForce RTX 5090 (32 GB, FP32 `allow_tf32=False`, 3 步预热 + 50 步同步计时)
+
+| 模型 | Batch Size | InfiniTrain 5090 (imgs/s) | PyTorch 5090 (`allow_tf32=False`, imgs/s) | **占 PyTorch 吞吐比例** | InfiniTrain 峰值显存 (`used`) | PyTorch 峰值显存 (`max_allocated`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **ResNet-18** | 64 | 3140.1 (20.38 ms) | 11111.0 (5.76 ms) | **28.3%** | 720 MB | 587.4 MB |
+| **ResNet-18** | 128 | **3257.0** (39.30 ms) | 9933.0 (12.89 ms) | **32.8%** | 1286 MB | 933.9 MB |
+| **ResNet-18** | 256 | **3282.1** (78.00 ms) | 9826.0 (26.05 ms) | **33.4%** | 2446 MB | 1341.5 MB |
+| **MobileNetV2** | 64 | 4045.9 (15.82 ms) | 8403.3 (7.62 ms) | **48.1%** | 1278 MB | 1237.7 MB |
+| **MobileNetV2** | 128 | **4243.2** (30.17 ms) | 9152.6 (13.99 ms) | **46.4%** | 2464 MB | 2399.4 MB |
+| **MobileNetV2** | 256 | **4215.4** (60.73 ms) | 9414.3 (27.19 ms) | **44.8%** | 4783 MB | 4730.3 MB |
+
+> 在 RTX 5090 单卡开启 **BF16 Autocast (`bs=128`)** 时：ResNet-18 进一步提升至 **4637.8 imgs/s**（`27.60 ms/step`，较 FP32 **提速 `+42.4%`**，`peak_used=1029 MB`）；MobileNetV2 达 **4340.6 imgs/s**（`29.49 ms/step`，`peak_used=2050 MB`）。
+
+#### (B) 本地验证平台：单卡 NVIDIA GeForce RTX 5060 Laptop (8 GB, FP32 `allow_tf32=False`)
 
 | 模型 | Batch Size | InfiniTrain (imgs/s) | PyTorch (`allow_tf32=False`, imgs/s) | **占 PyTorch 吞吐比例** | InfiniTrain 峰值显存 (`used`) | PyTorch 峰值显存 (`max_allocated`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -258,7 +275,7 @@ Benchmark 方法：3 步预热 + 20–30 步设备同步计时（FP32，禁止 T
 | **MobileNetV2** | 128 | 653.2 (bench) / **793.8** (train 稳态) | 1793.8 (71.36 ms) | **36.4%** / **44.2%** | 2464 MB | 2390.5 MB |
 | **MobileNetV2** | 256 | **934.5** (273.95 ms) | 1698.8 (150.69 ms) | **55.0%** | 4783 MB | 4733.3 MB |
 
-所有模型在所有 batch size 上均满足并超过自研 CUDA 算子 **$\ge 25\%$ PyTorch 吞吐** 的性能要求；其中 MobileNetV2 的 `peak_used` 与 PyTorch 差距仅 **1.0%–3.1%**（近乎零额外显存膨胀）。
+在 RTX 5090 与 RTX 5060 双平台上，所有模型在所有 batch size 下均稳定超过自研 CUDA 算子 **$\ge 25\%$ PyTorch 吞吐** 的验收要求（RTX 5090 上 ResNet-18 达 **28.3%–33.4%**，MobileNetV2 达 **44.8%–48.1%**）。
 
 ---
 
@@ -288,22 +305,39 @@ Benchmark 方法：3 步预热 + 20–30 步设备同步计时（FP32，禁止 T
 
 ---
 
-### 3.5 双卡 DDP 实现与硬件限制说明
+### 3.5 双卡 2 × RTX 5090 NCCL DDP 加速比、收敛与分布式续训实测
 
-- **本地单卡环境限制**：本机物理 GPU 仅有一张 **NVIDIA GeForce RTX 5060 Laptop GPU (8 GB VRAM)**，无法在同一物理机上对 2 张独立 GPU 执行真实 NCCL 多卡吞吐加速比实测（多进程共享单卡会导致显存与算力争抢而非真实多卡扩展）。
-- **已验证能力与一键复现命令**：框架层已完整实现基于 `DistributedDataLoader`、线程化 `Rank` 初始化、`DistributedDataParallel` NCCL 梯度 `AllReduce` 与分布式 Checkpoint 的端到端 2-GPU 训练路径，并支持 **ResNet-18 与 MobileNetV2** 双模型。在本地通过 `--verify_shards` 已确认双分片数据零重叠全覆盖与梯度等价性误差 $\le 9.54 \times 10^{-7}$。在任意双卡主机上可直接运行以下一键命令复现双卡 DDP 训练与评测：
+在 **2 × NVIDIA GeForce RTX 5090 (32 GB × 2)** 主机上完成端到端双卡 NCCL `DistributedDataParallel` 吞吐扩展性、20-epoch 收敛精度与分布式 Checkpoint 断点续训实测（跨 PCIe Root Complex VFIO 透传虚拟机下设置 `NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1` 走 Host Pinned SHM 通道）：
+
+#### (1) 1-GPU vs 2-GPU NCCL DDP 吞吐扩展性（`--bench_steps=50`）
+
+| 模型与精度 | 扩展模式 | 1 × RTX 5090 吞吐 | **2 × RTX 5090 DDP 吞吐** | **双卡加速比（参考线 `>= 1.5x`）** | 并行扩展效率 | 每卡 `peak_used` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **ResNet-18 (FP32)** | Strong Scaling (`global_bs=128`: `1×128` vs `2×64`) | 3257.0 imgs/s | **6067.8 imgs/s** (21.10 ms) | **`1.86x`**（相对 `1×64` 为 `1.93x`） | 93.1% | 730 MB |
+| **ResNet-18 (FP32)** | Weak Scaling (`128/GPU`: `1×128` vs `2×128`) | 3257.0 imgs/s | **6419.8 imgs/s** (39.88 ms) | **`1.97x`** | **98.6%** | 1287 MB |
+| **ResNet-18 (BF16)** | Weak Scaling (`128/GPU`: `1×128` vs `2×128`) | 4637.8 imgs/s | **9127.2 imgs/s** (28.05 ms) | **`1.97x`**（较单卡 FP32 `2.80x`） | **98.4%** | 1055 MB |
+| **MobileNetV2 (FP32)** | Strong Scaling (`global_bs=128`: `1×128` vs `2×64`) | 4243.2 imgs/s | **7815.6 imgs/s** (16.38 ms) | **`1.84x`**（相对 `1×64` 为 `1.93x`） | 92.1% | 1286 MB |
+| **MobileNetV2 (FP32)** | Weak Scaling (`128/GPU`: `1×128` vs `2×128`) | 4243.2 imgs/s | **8286.9 imgs/s** (30.89 ms) | **`1.95x`** | **97.6%** | 2472 MB |
+| **MobileNetV2 (BF16)** | Weak Scaling (`128/GPU`: `1×128` vs `2×128`) | 4340.6 imgs/s | **8453.3 imgs/s** (30.28 ms) | **`1.95x`** | **97.4%** | 2058 MB |
+
+#### (2) 2-GPU DDP 分片校验、20-Epoch 收敛与分布式 Checkpoint 续训验证
+- **5090 双分片与梯度同步校验（`--verify_shards`）**：`Overlap = 0, Union = 50000, DatasetSize = 50000 -> PASS`；双分片平均梯度与合并单批梯度 `max_abs_diff` 分别为 **`4.77e-7`（ResNet-18）** 与 **`1.32e-6`（MobileNetV2）**，远低于 `1e-5` 阈值。
+- **2-GPU DDP 20-Epoch 收敛结果（`--nthread_per_process=2 --batch_size=64`, `global_bs=128`）**：
+  - **ResNet-18**：总耗时仅 **178 秒**，最终 **`test_acc = 89.06%`**（`train_loss=0.1548, test_loss=0.3290`），稳态吞吐 `5931.1 imgs/s`。
+  - **MobileNetV2（加分项）**：总耗时仅 **134 秒**，最终 **`test_acc = 90.13%`**（`train_loss=0.1511, test_loss=0.2888`），稳态吞吐 `7726.4 imgs/s`。
+- **2-GPU 分布式 Checkpoint 保存与恢复验证**：从双卡 ResNet-18 第 10 轮保存的分布式存档（`185 tensor shards` + 各卡独立 RNG 状态 `cifar10_extra_state_rank{0,1}.txt`）恢复双卡训练 Epoch 11–12，实测恢复首步 `step 3901` (`train_loss=0.4355`)、Epoch 11 (`train_loss=0.5458, test_loss=0.6661, test_acc=77.09%`) 及 Epoch 12 (`train_loss=0.4791, test_loss=0.5940, test_acc=79.57%`) 与不中断双卡训练 **逐 step 至小数点后 4 位完全一致**。
 
 ```bash
-# ResNet-18 双卡 NCCL DDP 训练与断点保存
+# ResNet-18 双卡 NCCL DDP 训练（global_bs = 64 * 2 = 128）与断点保存
 ./build/cuda/cifar10 --model=resnet18 --device=cuda --nthread_per_process=2 \
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
-  --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 \
+  --batch_size=64 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 \
   --augment=true --save=checkpoints/ddp_resnet18 --save_epoch=10
 
 # MobileNetV2 双卡 NCCL DDP 训练（加分项）
 ./build/cuda/cifar10 --model=mobilenet_v2 --device=cuda --nthread_per_process=2 \
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
-  --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 --augment=true
+  --batch_size=64 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 --augment=true
 ```
 
 ---
@@ -314,6 +348,6 @@ Benchmark 方法：3 步预热 + 20–30 步设备同步计时（FP32，禁止 T
 | :--- | :--- | :--- | :--- | :--- |
 | **基础视觉算子对齐矩阵** | `Conv2d`(3x3 s=1/s=2, 1x1, groups=2, depthwise)、`BatchNorm2d`(train/eval)、`ReLU`、`ReLU6`、`MaxPool2d`、`AdaptiveAvgPool2d`(1x1/2x2)、`Flatten`、`Add` | CPU FP32 / CUDA FP32 | `bs ∈ {1, 8, 128}`；`res ∈ {32, 64}` | 全部与 PyTorch（禁 TF32）前反向对齐，相对 $L_2 \le 2.34 \times 10^{-6}$ |
 | **整网数值对齐矩阵** | `ResNet-18`、`MobileNetV2`（单步前反向 + SGD 单步 + 10-step + Checkpoint 续训） | CPU FP32 / CUDA FP32 | `bs ∈ {1, 8, 128}`；`res ∈ {32, 64}` | Logits/Loss/BN buffer/Eval 梯度全达标；10-step 与 Checkpoint 续训均通过 |
-| **性能与显存 Benchmark 矩阵** | `ResNet-18`、`MobileNetV2`（GEMM、Naive、BF16 Autocast） | CUDA FP32 (`gemm`/`naive`) & CUDA BF16 | `bs ∈ {32, 64, 128, 256}`；`res = 32` | 全部达到 PyTorch 吞吐 `25.3%~55.0%`；`gemm` 提速 `5.0x~19.4x`；BF16 降显存 `16.8%~20.0%` |
-| **端到端训练与断点续训矩阵** | `ResNet-18` (20-ep FP32 & BF16 + Epoch-10 续训)、`MobileNetV2` (20-ep FP32)、CPU 冒烟（`lr=0.01, 5 steps`） | CPU FP32 (`bs=16`) / CUDA FP32 (`bs=128`) / CUDA BF16 (`bs=128`) | `res = 32` | CUDA FP32 达 **90.10%** / **90.16%**；BF16 达 **88.95%**；断点续训 4 位小数完全一致 |
-| **多卡 DDP 与权重互导矩阵** | `ResNet-18`、`MobileNetV2`（`--verify_shards`、`--export_weights` -> `--eval_only`） | CUDA FP32 | `bs = 128`, `50000` 全样本分片 | 2-shard 索引零重叠全覆盖，梯度等价差 $\le 9.54 \times 10^{-7}$；真 2-GPU NCCL 吞吐待双卡机器实测 |
+| **单卡性能与显存矩阵** | `ResNet-18`、`MobileNetV2`（GEMM、Naive、BF16 Autocast） | RTX 5090 & RTX 5060（FP32 / BF16） | `bs ∈ {32, 64, 128, 256}`；`res = 32` | 5090 达 PyTorch 吞吐 **28.3%~48.1%**（5060 达 **25.3%~55.0%**）；`gemm` 提速 `5.0x~19.4x`；BF16 降显存 `16.8%~20.0%` |
+| **端到端单卡训练与续训** | `ResNet-18` (20-ep FP32 & BF16 + Epoch-10 续训)、`MobileNetV2` (20-ep FP32)、CPU 冒烟 | CPU FP32 (`bs=16`) / CUDA FP32 & BF16 (`bs=128`) | `res = 32` | 单卡 FP32 **90.10% / 90.16%**；BF16 **88.95%**（吞吐 `+35.9%`）；续训 4 位小数完全一致 |
+| **双卡 2×RTX 5090 DDP 与权重互导** | `ResNet-18`、`MobileNetV2`（`dp=2` 吞吐/20-ep/分布式续训、`--verify_shards`、`--export_weights`） | **2 × RTX 5090**（FP32 & BF16） | 每卡 `bs ∈ {64, 128}`（全局 `128, 256`） | **双卡加速比 `1.84x~1.97x`**（`>= 1.5x`）；20-ep 精度 **89.06% / 90.13%**；双卡续训 4 位小数完全一致 |

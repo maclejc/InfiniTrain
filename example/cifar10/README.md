@@ -85,10 +85,11 @@ Both C++ (`example/cifar10/models.{h,cc}`) and Python (`example/cifar10/scripts/
 ./build/cuda/cifar10 --verify_shards --model=resnet18 --device=cuda \
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json
 
-# Launch 2-GPU NCCL DDP training on a 2-GPU host
+# Launch 2-GPU NCCL DDP training on a 2-GPU host (per-rank bs=64 -> global_bs=128;
+# on VFIO/IOMMU cloud VMs without direct PCIe P2P, prefix with NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1)
 ./build/cuda/cifar10 --model=resnet18 --device=cuda --nthread_per_process=2 \
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
-  --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 --augment=true
+  --batch_size=64 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 --augment=true
 ```
 
 ## 5. PyTorch Numerical Alignment, Weight Export & Kernel Comparison
