@@ -95,15 +95,20 @@ Both C++ (`example/cifar10/models.{h,cc}`) and Python (`example/cifar10/scripts/
 ## 5. PyTorch Numerical Alignment, Weight Export & Kernel Comparison
 
 ```bash
-# Full CPU & CUDA numerical alignment suite vs PyTorch (with TF32 disabled)
+# Full CPU & CUDA numerical alignment suite vs PyTorch (113 assertions, TF32 disabled)
 python3 example/cifar10/scripts/export_and_align.py --align --devices cpu cuda
 
-# Export PyTorch weights (.bin ITVT) and evaluate in InfiniTrain
-python3 example/cifar10/scripts/export_and_align.py --model=resnet18 --export_weights=/tmp/resnet18.bin
-./build/cuda/cifar10 --model=resnet18 --device=cuda --eval_only --load=/tmp/resnet18.bin \
+# Export PyTorch weights into InfiniTrain native CKPT format (.ckpt) or ITVT (.bin) and evaluate
+python3 example/cifar10/scripts/export_and_align.py --model=resnet18 --export_weights=/tmp/resnet18.ckpt
+./build/cuda/cifar10 --model=resnet18 --device=cuda --eval_only --load=/tmp/resnet18.ckpt \
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json
 
-# Compare custom naive Conv2d kernel vs default im2col + cuBLAS GEMM
-INFINITRAIN_CONV2D_ALGO=naive ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
-INFINITRAIN_CONV2D_ALGO=gemm  ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
+# Compare 5-tier CUDA Conv2d kernels (naive / strided_gemm / gemm / default winograd / optional -DUSE_CUDNN=ON cudnn)
+INFINITRAIN_CONV2D_ALGO=naive        ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=5
+INFINITRAIN_CONV2D_ALGO=strided_gemm ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
+INFINITRAIN_CONV2D_ALGO=gemm         ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
+INFINITRAIN_CONV2D_ALGO=winograd     ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
+
+# Pure device compute benchmark (pre-staged GPU batch matching PyTorch benchmark methodology)
+./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20 --bench_synthetic=true
 ```
