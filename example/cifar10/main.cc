@@ -1,20 +1,23 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <memory>
 #include <numeric>
-#include <sstream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "gflags/gflags.h"
+#include "glog/flags.h"
 #include "glog/logging.h"
 
 #include "infini_train/include/autocast.h"
@@ -69,8 +72,10 @@ DEFINE_int64(max_steps, -1,
              "Optional max total optimizer steps (-1 unlimited)");
 DEFINE_int64(log_interval, 50, "Step interval for training logs");
 DEFINE_bool(eval_only, false, "Evaluate test set only");
-DEFINE_string(save, "", "Directory to save checkpoints (or .bin weights)");
-DEFINE_string(load, "", "Directory or .bin weights file to load/resume from");
+DEFINE_string(save, "",
+              "Directory to save checkpoints (or .ckpt / .bin weights)");
+DEFINE_string(load, "",
+              "Directory or .ckpt / .bin weights file to load or resume from");
 DEFINE_int64(save_epoch, -1, "Optional mid-run checkpoint save after epoch K");
 DEFINE_int32(nthread_per_process, 1, "Number of local GPU DDP worker threads");
 DEFINE_bool(verify_shards, false,
@@ -78,6 +83,9 @@ DEFINE_bool(verify_shards, false,
 DEFINE_int64(
     bench_steps, 0,
     "If > 0, run N timed training steps after warmup for benchmarking");
+DEFINE_bool(bench_synthetic, false,
+            "Pre-stage batch on device for pure compute step benchmark "
+            "(matches PyTorch)");
 DEFINE_string(align_dir, "",
               "Run PyTorch alignment scenario from manifest in directory");
 DEFINE_string(profile_prefix, "",
@@ -306,7 +314,12 @@ int RunAlignMode(const Device &device) {
         m.count("do_step") ? (std::stoi(m.at("do_step")) != 0) : false;
     auto model =
         vision::BuildVisionModel(model_name, FLAGS_config_path, device, 42);
-    vision::LoadNamedTensorsBin((dir / "weights.bin").string(), *model, true);
+    if (fs::exists(dir / "weights.ckpt")) {
+      model->LoadStateDict(
+          Checkpoint::LoadStateDictFile((dir / "weights.ckpt").string()));
+    } else {
+      vision::LoadNamedTensorsBin((dir / "weights.bin").string(), *model, true);
+    }
     model->Train(training);
 
     auto x = std::make_shared<Tensor>(inputs.at("x")->To(device));
@@ -517,6 +530,22 @@ void RunVerifyShards(const Device &device) {
   // Full batch B=16 == avg(grad(shard0[0..8)), grad(shard1[8..16)))
   auto m_full = vision::BuildVisionModel(FLAGS_model, FLAGS_config_path, device,
                                          FLAGS_seed);
+  // Shift BN affine parameters away from the discontinuous ReLU/ReLU6 0/6 kinks
+  // so different cuBLAS tile choices between B=16 and B=8 do not flip a gate.
+  for (auto &mod : m_full->modules()) {
+    if (mod->type() == nn::BatchNorm2d::kType) {
+      auto *w = mod->mutable_parameter(nn::BatchNorm2d::kParamWeightName);
+      auto *b = mod->mutable_parameter(nn::BatchNorm2d::kParamBiasName);
+      Tensor w_cpu((*w)->Dims(), DataType::kFLOAT32, Device());
+      Tensor b_cpu((*b)->Dims(), DataType::kFLOAT32, Device());
+      std::fill_n(static_cast<float *>(w_cpu.DataPtr()), w_cpu.NumElements(),
+                  0.15f);
+      std::fill_n(static_cast<float *>(b_cpu.DataPtr()), b_cpu.NumElements(),
+                  1.5f);
+      (*w)->CopyFrom(w_cpu.To(device));
+      (*b)->CopyFrom(b_cpu.To(device));
+    }
+  }
   auto m_shard = vision::BuildVisionModel(FLAGS_model, FLAGS_config_path,
                                           device, FLAGS_seed);
   m_shard->LoadStateDict(m_full->StateDict());
@@ -631,6 +660,8 @@ void TrainWorker(const parallel::Rank &rank) {
       FLAGS_model, FLAGS_config_path, device, FLAGS_seed);
   if (!FLAGS_load.empty() && FLAGS_load.ends_with(".bin")) {
     vision::LoadNamedTensorsBin(FLAGS_load, *model, true);
+  } else if (!FLAGS_load.empty() && FLAGS_load.ends_with(".ckpt")) {
+    model->LoadStateDict(Checkpoint::LoadStateDictFile(FLAGS_load));
   }
 
   if (ddp_world_size > 1) {
@@ -648,7 +679,8 @@ void TrainWorker(const parallel::Rank &rank) {
 
   int64_t start_epoch = 0;
   int64_t global_step = 0;
-  if (!FLAGS_load.empty() && !FLAGS_load.ends_with(".bin")) {
+  if (!FLAGS_load.empty() && !FLAGS_load.ends_with(".bin") &&
+      !FLAGS_load.ends_with(".ckpt")) {
     TrainerState state;
     Checkpoint::Load(FLAGS_load, *model, optimizer.get(), state,
                      scheduler.get());
@@ -733,11 +765,23 @@ void TrainWorker(const parallel::Rank &rank) {
         train_dataset, static_cast<size_t>(FLAGS_batch_size),
         static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size));
     auto it = bench_loader.begin();
+    std::shared_ptr<Tensor> pre_x;
+    std::shared_ptr<Tensor> pre_y;
+    if (FLAGS_bench_synthetic) {
+      auto [raw_x0, raw_y0] = *it;
+      const int64_t b0 = raw_x0->Dims()[0];
+      pre_x = std::make_shared<Tensor>(
+          raw_x0
+              ->View({b0, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
+                      CIFAR10Dataset::kWidth})
+              ->To(device));
+      pre_y = std::make_shared<Tensor>(raw_y0->View({b0})->To(device));
+    }
     const int64_t warmup = 3;
     std::chrono::high_resolution_clock::time_point t_start;
     impl->ResetMemPoolHighWatermarks(device);
     for (int64_t s = 0; s < warmup + FLAGS_bench_steps; ++s) {
-      if (it == bench_loader.end()) {
+      if (!FLAGS_bench_synthetic && it == bench_loader.end()) {
         it = bench_loader.begin();
       }
       if (s == warmup) {
@@ -745,15 +789,19 @@ void TrainWorker(const parallel::Rank &rank) {
         impl->ResetMemPoolHighWatermarks(device);
         t_start = std::chrono::high_resolution_clock::now();
       }
-      auto [raw_x, raw_y] = *it;
-      ++it;
-      const int64_t b = raw_x->Dims()[0];
-      auto x = std::make_shared<Tensor>(
-          raw_x
-              ->View({b, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
-                      CIFAR10Dataset::kWidth})
-              ->To(device));
-      auto y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
+      std::shared_ptr<Tensor> x = pre_x;
+      std::shared_ptr<Tensor> y = pre_y;
+      if (!FLAGS_bench_synthetic) {
+        auto [raw_x, raw_y] = *it;
+        ++it;
+        const int64_t b = raw_x->Dims()[0];
+        x = std::make_shared<Tensor>(
+            raw_x
+                ->View({b, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
+                        CIFAR10Dataset::kWidth})
+                ->To(device));
+        y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
+      }
       optimizer->ZeroGrad();
       infini_train::AutocastGuard autocast_guard(device.type(), dtype);
       auto logits = (*model)({x})[0];
@@ -773,10 +821,11 @@ void TrainWorker(const parallel::Rank &rank) {
     auto [used_mb, reserved_mb] = impl->GetMemPoolPeakMB(device);
     if (rank.IsMainRank()) {
       LOG(INFO) << std::format(
-          "[Benchmark] model={} | device={} | dtype={} | dp={} | bs={} | "
-          "steps={} | avg_step_ms={:.3f} | imgs/s={:.1f} | peak_used_mb={} | "
-          "peak_reserved_mb={}",
-          FLAGS_model, FLAGS_device, FLAGS_dtype, ddp_world_size,
+          "[Benchmark] model={} | device={} | dtype={} | mode={} | dp={} | "
+          "bs={} | steps={} | avg_step_ms={:.3f} | imgs/s={:.1f} | "
+          "peak_used_mb={} | peak_reserved_mb={}",
+          FLAGS_model, FLAGS_device, FLAGS_dtype,
+          FLAGS_bench_synthetic ? "compute" : "e2e", ddp_world_size,
           FLAGS_batch_size, FLAGS_bench_steps,
           (secs * 1000.0) / FLAGS_bench_steps, imgs_per_sec, used_mb,
           reserved_mb);
@@ -883,6 +932,10 @@ void TrainWorker(const parallel::Rank &rank) {
         if (rank.IsMainRank()) {
           vision::SaveNamedTensorsBin(FLAGS_save, model->StateDict());
         }
+      } else if (FLAGS_save.ends_with(".ckpt")) {
+        if (rank.IsMainRank()) {
+          Checkpoint::SaveStateDictFile(FLAGS_save, model->StateDict());
+        }
       } else {
         const auto ckpt_dir = std::filesystem::path(FLAGS_save) /
                               std::format("epoch_{:02d}", epoch + 1);
@@ -906,6 +959,10 @@ void TrainWorker(const parallel::Rank &rank) {
     if (FLAGS_save.ends_with(".bin")) {
       if (rank.IsMainRank()) {
         vision::SaveNamedTensorsBin(FLAGS_save, model->StateDict());
+      }
+    } else if (FLAGS_save.ends_with(".ckpt")) {
+      if (rank.IsMainRank()) {
+        Checkpoint::SaveStateDictFile(FLAGS_save, model->StateDict());
       }
     } else {
       TrainerState st{.global_step = global_step,

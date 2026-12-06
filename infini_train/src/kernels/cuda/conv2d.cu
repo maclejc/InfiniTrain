@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -7,6 +9,9 @@
 #include <vector>
 
 #include <cub/block/block_reduce.cuh>
+#ifdef USE_CUDNN
+#include <cudnn.h>
+#endif
 
 #include "glog/logging.h"
 
@@ -25,10 +30,100 @@
 namespace infini_train::kernels::cuda {
 namespace {
 
-bool UseNaiveConv2dAlgo() {
+enum class Conv2dAlgo {
+  kAuto,
+  kWinograd,
+  kGemm,
+  kStridedGemm,
+  kNaive,
+  kCudnn,
+};
+
+Conv2dAlgo GetConv2dAlgo() {
   const char *env = std::getenv("INFINITRAIN_CONV2D_ALGO");
-  return env != nullptr && std::strcmp(env, "naive") == 0;
+  if (env == nullptr || env[0] == '\0' || std::strcmp(env, "auto") == 0) {
+    return Conv2dAlgo::kAuto;
+  }
+  if (std::strcmp(env, "winograd") == 0) {
+    return Conv2dAlgo::kWinograd;
+  }
+  if (std::strcmp(env, "gemm") == 0) {
+    return Conv2dAlgo::kGemm;
+  }
+  if (std::strcmp(env, "strided_gemm") == 0) {
+    return Conv2dAlgo::kStridedGemm;
+  }
+  if (std::strcmp(env, "naive") == 0) {
+    return Conv2dAlgo::kNaive;
+  }
+  if (std::strcmp(env, "cudnn") == 0) {
+    return Conv2dAlgo::kCudnn;
+  }
+  return Conv2dAlgo::kAuto;
 }
+
+struct DeviceWorkspace {
+  std::shared_ptr<Tensor> buf_a;
+  std::shared_ptr<Tensor> buf_b;
+};
+
+void *GetWorkspacePtr(int slot, size_t bytes, Device device) {
+  if (bytes == 0) {
+    return nullptr;
+  }
+  // Intentionally heap-allocated without static-exit destruction to avoid
+  // freeing CUDA memory after CUDA runtime teardown (matches CudaStream).
+  thread_local auto *ws_table = new std::array<DeviceWorkspace, 16>();
+  const size_t dev_idx =
+      static_cast<size_t>(std::max(0, static_cast<int>(device.index())));
+  CHECK_LT(dev_idx, ws_table->size());
+  auto &entry = (*ws_table)[dev_idx];
+  std::shared_ptr<Tensor> &buf = (slot == 0) ? entry.buf_a : entry.buf_b;
+  if (!buf || buf->GetDevice() != device ||
+      static_cast<size_t>(buf->SizeInBytes()) < bytes) {
+    const int64_t alloc_bytes =
+        static_cast<int64_t>(((bytes + 255) / 256) * 256);
+    buf = std::make_shared<Tensor>(std::vector<int64_t>{alloc_bytes},
+                                   DataType::kUINT8, device);
+  }
+  return buf->DataPtr();
+}
+
+#ifdef USE_CUDNN
+#define CUDNN_CHECK(expr)                                                   \
+  do {                                                                      \
+    const cudnnStatus_t _status = (expr);                                   \
+    CHECK_EQ(_status, CUDNN_STATUS_SUCCESS)                                 \
+        << "cuDNN error: " << cudnnGetErrorString(_status) << " (" << #expr \
+        << ")";                                                             \
+  } while (0)
+
+cudnnHandle_t GetCudnnHandle(Device device, cudaStream_t stream) {
+  thread_local auto *handles = new std::array<cudnnHandle_t, 16>();
+  const size_t dev_idx =
+      static_cast<size_t>(std::max(0, static_cast<int>(device.index())));
+  CHECK_LT(dev_idx, handles->size());
+  if ((*handles)[dev_idx] == nullptr) {
+    CUDNN_CHECK(cudnnCreate(&(*handles)[dev_idx]));
+  }
+  CUDNN_CHECK(cudnnSetStream((*handles)[dev_idx], stream));
+  return (*handles)[dev_idx];
+}
+
+cudnnDataType_t ToCudnnDataType(DataType dtype) {
+  switch (dtype) {
+    case DataType::kFLOAT32:
+      return CUDNN_DATA_FLOAT;
+    case DataType::kBFLOAT16:
+      return CUDNN_DATA_BFLOAT16;
+    case DataType::kFLOAT16:
+      return CUDNN_DATA_HALF;
+    default:
+      LOG(FATAL) << "Unsupported cuDNN DataType: " << static_cast<int>(dtype);
+      return CUDNN_DATA_FLOAT;
+  }
+}
+#endif
 
 template <typename T>
 __global__ void AddConvBiasKernel(T *__restrict__ output,
@@ -40,8 +135,441 @@ __global__ void AddConvBiasKernel(T *__restrict__ output,
   if (idx >= total_numel) {
     return;
   }
-  const int64_t c = (idx / out_HW) % C_out;
+  int64_t c;
+  if (total_numel <= 0x7fffffffLL) {
+    c = (static_cast<uint32_t>(idx) / static_cast<uint32_t>(out_HW)) %
+        static_cast<uint32_t>(C_out);
+  } else {
+    c = (idx / out_HW) % C_out;
+  }
   output[idx] = common::cuda::Add(output[idx], bias[c]);
+}
+
+template <typename T>
+__global__ void TransposeNCHWToCNHWKernel(const T *__restrict__ src,
+                                          T *__restrict__ dst,
+                                          int64_t total_numel, int64_t N,
+                                          int64_t C, int64_t HW) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_numel) {
+    return;
+  }
+  if (total_numel <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t hw = u_idx % static_cast<uint32_t>(HW);
+    const uint32_t t = u_idx / static_cast<uint32_t>(HW);
+    const uint32_t n = t % static_cast<uint32_t>(N);
+    const uint32_t c = t / static_cast<uint32_t>(N);
+    dst[idx] = src[(static_cast<int64_t>(n) * C + c) * HW + hw];
+  } else {
+    const int64_t hw = idx % HW;
+    const int64_t t = idx / HW;
+    const int64_t n = t % N;
+    const int64_t c = t / N;
+    dst[idx] = src[(n * C + c) * HW + hw];
+  }
+}
+
+template <typename T>
+__global__ void TransposeCNHWToNCHWBiasKernel(const T *__restrict__ src,
+                                              const T *__restrict__ bias,
+                                              T *__restrict__ dst,
+                                              int64_t total_numel, int64_t N,
+                                              int64_t C, int64_t HW) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_numel) {
+    return;
+  }
+  int64_t c;
+  int64_t src_idx;
+  if (total_numel <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t hw = u_idx % static_cast<uint32_t>(HW);
+    const uint32_t t = u_idx / static_cast<uint32_t>(HW);
+    const uint32_t cu = t % static_cast<uint32_t>(C);
+    const uint32_t n = t / static_cast<uint32_t>(C);
+    c = static_cast<int64_t>(cu);
+    src_idx = (c * N + n) * HW + hw;
+  } else {
+    const int64_t hw = idx % HW;
+    const int64_t t = idx / HW;
+    c = t % C;
+    const int64_t n = t / C;
+    src_idx = (c * N + n) * HW + hw;
+  }
+  T val = src[src_idx];
+  if (bias != nullptr) {
+    val = common::cuda::Add(val, bias[c]);
+  }
+  dst[idx] = val;
+}
+
+template <typename T>
+__global__ void Im2ColCNHWKernel(const T *__restrict__ data_im,
+                                 T *__restrict__ data_col,
+                                 int64_t total_col_elements, int64_t N,
+                                 int64_t C_in, int64_t H, int64_t W, int64_t kH,
+                                 int64_t kW, int64_t pH, int64_t pW, int64_t sH,
+                                 int64_t sW, int64_t out_H, int64_t out_W) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_col_elements) {
+    return;
+  }
+  const int64_t out_HW = out_H * out_W;
+  const int64_t M_sp = N * out_HW;
+  int64_t n, oh, ow, kw, kh, c_im;
+  if (total_col_elements <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t m_sp_u = static_cast<uint32_t>(M_sp);
+    const uint32_t out_hw_u = static_cast<uint32_t>(out_HW);
+    const uint32_t out_w_u = static_cast<uint32_t>(out_W);
+    const uint32_t kw_u = static_cast<uint32_t>(kW);
+    const uint32_t kh_u = static_cast<uint32_t>(kH);
+
+    const uint32_t col_idx = u_idx % m_sp_u;
+    const uint32_t c_col = u_idx / m_sp_u;
+    n = col_idx / out_hw_u;
+    const uint32_t out_idx = col_idx % out_hw_u;
+    oh = out_idx / out_w_u;
+    ow = out_idx % out_w_u;
+    kw = c_col % kw_u;
+    kh = (c_col / kw_u) % kh_u;
+    c_im = c_col / (kh_u * kw_u);
+  } else {
+    const int64_t col_idx = idx % M_sp;
+    const int64_t c_col = idx / M_sp;
+    n = col_idx / out_HW;
+    const int64_t out_idx = col_idx % out_HW;
+    oh = out_idx / out_W;
+    ow = out_idx % out_W;
+    kw = c_col % kW;
+    kh = (c_col / kW) % kH;
+    c_im = c_col / (kH * kW);
+  }
+
+  const int64_t ih = oh * sH - pH + kh;
+  const int64_t iw = ow * sW - pW + kw;
+  if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
+    data_col[idx] = data_im[((n * C_in + c_im) * H + ih) * W + iw];
+  } else {
+    data_col[idx] = common::cuda::Cast<T>(0.0f);
+  }
+}
+
+template <typename T>
+__global__ void Col2ImCNHWKernel(const T *__restrict__ data_col,
+                                 T *__restrict__ data_im,
+                                 int64_t total_im_elements, int64_t N,
+                                 int64_t C_in, int64_t H, int64_t W, int64_t kH,
+                                 int64_t kW, int64_t pH, int64_t pW, int64_t sH,
+                                 int64_t sW, int64_t out_H, int64_t out_W) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_im_elements) {
+    return;
+  }
+  int64_t iw, ih, c_im, n;
+  if (total_im_elements <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t w_u = static_cast<uint32_t>(W);
+    const uint32_t h_u = static_cast<uint32_t>(H);
+    const uint32_t cin_u = static_cast<uint32_t>(C_in);
+    iw = u_idx % w_u;
+    ih = (u_idx / w_u) % h_u;
+    c_im = (u_idx / (h_u * w_u)) % cin_u;
+    n = u_idx / (cin_u * h_u * w_u);
+  } else {
+    iw = idx % W;
+    ih = (idx / W) % H;
+    c_im = (idx / (H * W)) % C_in;
+    n = idx / (C_in * H * W);
+  }
+
+  const int64_t out_HW = out_H * out_W;
+  const int64_t M_sp = N * out_HW;
+  const int64_t n_base = n * out_HW;
+
+  float val = 0.0f;
+  const int64_t ih_p = ih + pH;
+  const int64_t iw_p = iw + pW;
+  for (int64_t kh = 0; kh < kH; ++kh) {
+    const int64_t oh_num = ih_p - kh;
+    if (oh_num < 0 || (oh_num % sH) != 0) {
+      continue;
+    }
+    const int64_t oh = oh_num / sH;
+    if (oh >= out_H) {
+      continue;
+    }
+    for (int64_t kw = 0; kw < kW; ++kw) {
+      const int64_t ow_num = iw_p - kw;
+      if (ow_num < 0 || (ow_num % sW) != 0) {
+        continue;
+      }
+      const int64_t ow = ow_num / sW;
+      if (ow >= out_W) {
+        continue;
+      }
+      const int64_t c_col = (c_im * kH + kh) * kW + kw;
+      val += common::cuda::Cast<float>(
+          data_col[c_col * M_sp + n_base + oh * out_W + ow]);
+    }
+  }
+  data_im[idx] = common::cuda::Cast<T>(val);
+}
+
+// Winograd F(2x2, 3x3) filter transform: U = G * g * G^T -> [16, C_dst, C_src]
+// When flip_transpose is false (Forward): C_dst=C_out, C_src=C_in, g = W[dst,
+// src, r, s] When flip_transpose is true (Backward dX): C_dst=C_in,
+// C_src=C_out, g = W[src, dst, 2-r, 2-s]
+__global__ void WinogradFilterTransformKernel(const float *__restrict__ weight,
+                                              float *__restrict__ U,
+                                              int64_t C_dst, int64_t C_src,
+                                              bool flip_transpose) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t plane = C_dst * C_src;
+  if (idx >= plane) {
+    return;
+  }
+  const int64_t src_c = idx % C_src;
+  const int64_t dst_c = idx / C_src;
+  const float *w_ptr = flip_transpose ? (weight + (src_c * C_dst + dst_c) * 9)
+                                      : (weight + (dst_c * C_src + src_c) * 9);
+
+  float g[3][3];
+#pragma unroll
+  for (int r = 0; r < 3; ++r) {
+#pragma unroll
+    for (int s = 0; s < 3; ++s) {
+      g[r][s] =
+          flip_transpose ? w_ptr[(2 - r) * 3 + (2 - s)] : w_ptr[r * 3 + s];
+    }
+  }
+
+  float t[4][3];
+#pragma unroll
+  for (int s = 0; s < 3; ++s) {
+    t[0][s] = g[0][s];
+    t[1][s] = 0.5f * (g[0][s] + g[1][s] + g[2][s]);
+    t[2][s] = 0.5f * (g[0][s] - g[1][s] + g[2][s]);
+    t[3][s] = g[2][s];
+  }
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float u0 = t[i][0];
+    const float u1 = 0.5f * (t[i][0] + t[i][1] + t[i][2]);
+    const float u2 = 0.5f * (t[i][0] - t[i][1] + t[i][2]);
+    const float u3 = t[i][2];
+    U[(i * 4 + 0) * plane + idx] = u0;
+    U[(i * 4 + 1) * plane + idx] = u1;
+    U[(i * 4 + 2) * plane + idx] = u2;
+    U[(i * 4 + 3) * plane + idx] = u3;
+  }
+}
+
+// Winograd F(2x2, 3x3) input transform: V = B^T * d * B -> [16, C_src, P]
+__global__ void WinogradInputTransformKernel(const float *__restrict__ src,
+                                             float *__restrict__ V,
+                                             int64_t C_src, int64_t H,
+                                             int64_t W, int64_t P_H,
+                                             int64_t P_W, int64_t P) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t plane = C_src * P;
+  if (idx >= plane) {
+    return;
+  }
+  int64_t tile_p, c, tw, th, n;
+  const int64_t tiles_per_img = P_H * P_W;
+  if (plane <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t p_u = static_cast<uint32_t>(P);
+    const uint32_t pw_u = static_cast<uint32_t>(P_W);
+    const uint32_t tpi_u = static_cast<uint32_t>(tiles_per_img);
+    tile_p = u_idx % p_u;
+    c = u_idx / p_u;
+    n = static_cast<uint32_t>(tile_p) / tpi_u;
+    const uint32_t rem = static_cast<uint32_t>(tile_p) % tpi_u;
+    th = rem / pw_u;
+    tw = rem % pw_u;
+  } else {
+    tile_p = idx % P;
+    c = idx / P;
+    n = tile_p / tiles_per_img;
+    const int64_t rem = tile_p % tiles_per_img;
+    th = rem / P_W;
+    tw = rem % P_W;
+  }
+
+  const int64_t ih0 = th * 2 - 1;
+  const int64_t iw0 = tw * 2 - 1;
+  const float *src_nc = src + (n * C_src + c) * H * W;
+
+  float d[4][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int64_t ih = ih0 + i;
+    const bool valid_h = (ih >= 0 && ih < H);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int64_t iw = iw0 + j;
+      d[i][j] = (valid_h && iw >= 0 && iw < W) ? src_nc[ih * W + iw] : 0.0f;
+    }
+  }
+
+  float t[4][4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    t[0][j] = d[0][j] - d[2][j];
+    t[1][j] = d[1][j] + d[2][j];
+    t[2][j] = d[2][j] - d[1][j];
+    t[3][j] = d[1][j] - d[3][j];
+  }
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    V[(i * 4 + 0) * plane + idx] = t[i][0] - t[i][2];
+    V[(i * 4 + 1) * plane + idx] = t[i][1] + t[i][2];
+    V[(i * 4 + 2) * plane + idx] = t[i][2] - t[i][1];
+    V[(i * 4 + 3) * plane + idx] = t[i][1] - t[i][3];
+  }
+}
+
+// Winograd F(2x2, 3x3) output inverse transform: Y = A^T * M * A + bias
+__global__ void WinogradOutputTransformKernel(const float *__restrict__ M,
+                                              const float *__restrict__ bias,
+                                              float *__restrict__ dst,
+                                              int64_t C_dst, int64_t H,
+                                              int64_t W, int64_t P_H,
+                                              int64_t P_W, int64_t P) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t plane = C_dst * P;
+  if (idx >= plane) {
+    return;
+  }
+  int64_t tile_p, c, tw, th, n;
+  const int64_t tiles_per_img = P_H * P_W;
+  if (plane <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t p_u = static_cast<uint32_t>(P);
+    const uint32_t pw_u = static_cast<uint32_t>(P_W);
+    const uint32_t tpi_u = static_cast<uint32_t>(tiles_per_img);
+    tile_p = u_idx % p_u;
+    c = u_idx / p_u;
+    n = static_cast<uint32_t>(tile_p) / tpi_u;
+    const uint32_t rem = static_cast<uint32_t>(tile_p) % tpi_u;
+    th = rem / pw_u;
+    tw = rem % pw_u;
+  } else {
+    tile_p = idx % P;
+    c = idx / P;
+    n = tile_p / tiles_per_img;
+    const int64_t rem = tile_p % tiles_per_img;
+    th = rem / P_W;
+    tw = rem % P_W;
+  }
+
+  float m[4][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      m[i][j] = M[(i * 4 + j) * plane + idx];
+    }
+  }
+
+  float t[2][4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    t[0][j] = m[0][j] + m[1][j] + m[2][j];
+    t[1][j] = m[1][j] - m[2][j] - m[3][j];
+  }
+
+  const float b_val = bias != nullptr ? bias[c] : 0.0f;
+  float *dst_nc = dst + (n * C_dst + c) * H * W;
+  const int64_t oh0 = th * 2;
+  const int64_t ow0 = tw * 2;
+
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int64_t oh = oh0 + i;
+    if (oh < H) {
+      const float y0 = t[i][0] + t[i][1] + t[i][2] + b_val;
+      const float y1 = t[i][1] - t[i][2] - t[i][3] + b_val;
+      if (ow0 < W) {
+        dst_nc[oh * W + ow0] = y0;
+      }
+      if (ow0 + 1 < W) {
+        dst_nc[oh * W + ow0 + 1] = y1;
+      }
+    }
+  }
+}
+
+void RunWinograd3x3S1P1Fp32(Device device, cudaStream_t cuda_stream,
+                            const float *src, const float *weight,
+                            const float *bias, float *dst, int64_t N,
+                            int64_t C_src, int64_t C_dst, int64_t H, int64_t W,
+                            bool flip_transpose) {
+  constexpr int kThreads = 256;
+  const int64_t P_H = (H + 1) / 2;
+  const int64_t P_W = (W + 1) / 2;
+  const int64_t P = N * P_H * P_W;
+
+  const size_t u_bytes_raw =
+      static_cast<size_t>(16 * C_dst * C_src) * sizeof(float);
+  const size_t u_bytes = ((u_bytes_raw + 255) / 256) * 256;
+  const size_t v_bytes = static_cast<size_t>(16 * C_src * P) * sizeof(float);
+  const size_t m_bytes = static_cast<size_t>(16 * C_dst * P) * sizeof(float);
+
+  auto *ws0 =
+      static_cast<uint8_t *>(GetWorkspacePtr(0, u_bytes + v_bytes, device));
+  float *U_ws = reinterpret_cast<float *>(ws0);
+  float *V_ws = reinterpret_cast<float *>(ws0 + u_bytes);
+  float *M_ws = static_cast<float *>(GetWorkspacePtr(1, m_bytes, device));
+
+  const int64_t u_plane = C_dst * C_src;
+  const int u_blocks = static_cast<int>((u_plane + kThreads - 1) / kThreads);
+  WinogradFilterTransformKernel<<<u_blocks, kThreads, 0, cuda_stream>>>(
+      weight, U_ws, C_dst, C_src, flip_transpose);
+
+  const int64_t v_plane = C_src * P;
+  const int v_blocks = static_cast<int>((v_plane + kThreads - 1) / kThreads);
+  WinogradInputTransformKernel<<<v_blocks, kThreads, 0, cuda_stream>>>(
+      src, V_ws, C_src, H, W, P_H, P_W, P);
+
+  Gemm(device, GemmParams{
+                   .trans_a = GemmTranspose::kNoTranspose,
+                   .trans_b = GemmTranspose::kNoTranspose,
+                   .m = static_cast<int>(P),
+                   .n = static_cast<int>(C_dst),
+                   .k = static_cast<int>(C_src),
+                   .A = V_ws,
+                   .lda = static_cast<int>(P),
+                   .B = U_ws,
+                   .ldb = static_cast<int>(C_src),
+                   .C = M_ws,
+                   .ldc = static_cast<int>(P),
+                   .alpha = 1.0f,
+                   .beta = 0.0f,
+                   .batch_count = 16,
+                   .stride_a = static_cast<long long>(C_src * P),
+                   .stride_b = static_cast<long long>(C_dst * C_src),
+                   .stride_c = static_cast<long long>(C_dst * P),
+                   .input_dtype = DataType::kFLOAT32,
+                   .output_dtype = DataType::kFLOAT32,
+               });
+
+  const int64_t m_plane = C_dst * P;
+  const int m_blocks = static_cast<int>((m_plane + kThreads - 1) / kThreads);
+  WinogradOutputTransformKernel<<<m_blocks, kThreads, 0, cuda_stream>>>(
+      M_ws, bias, dst, C_dst, H, W, P_H, P_W, P);
 }
 
 template <typename T>
@@ -75,13 +603,22 @@ __global__ void Conv2dBiasGradKernel(const T *__restrict__ grad_output,
   if (c >= C_out) {
     return;
   }
-  const int64_t total_per_c = N * out_HW;
   double sum = 0.0;
-  for (int64_t idx = threadIdx.x; idx < total_per_c; idx += BLOCK_SIZE) {
-    const int64_t n = idx / out_HW;
-    const int64_t hw = idx % out_HW;
-    sum += static_cast<double>(
-        common::cuda::Cast<float>(grad_output[(n * C_out + c) * out_HW + hw]));
+  if (out_HW >= 32) {
+    for (int64_t n = 0; n < N; ++n) {
+      const T *row = grad_output + (n * C_out + c) * out_HW;
+      for (int64_t hw = threadIdx.x; hw < out_HW; hw += BLOCK_SIZE) {
+        sum += static_cast<double>(common::cuda::Cast<float>(row[hw]));
+      }
+    }
+  } else {
+    const int64_t total_per_c = N * out_HW;
+    for (int64_t idx = threadIdx.x; idx < total_per_c; idx += BLOCK_SIZE) {
+      const int64_t n = idx / out_HW;
+      const int64_t hw = idx % out_HW;
+      sum += static_cast<double>(common::cuda::Cast<float>(
+          grad_output[(n * C_out + c) * out_HW + hw]));
+    }
   }
   const double reduced = BlockReduce(temp_storage).Sum(sum);
   if (threadIdx.x == 0) {
@@ -185,10 +722,22 @@ __global__ void DepthwiseConv2dForwardKernel(
   if (idx >= total_out) {
     return;
   }
-  const int64_t ow = idx % out_W;
-  const int64_t oh = (idx / out_W) % out_H;
-  const int64_t c = (idx / (out_H * out_W)) % C;
-  const int64_t n = idx / (C * out_H * out_W);
+  int64_t ow, oh, c, n;
+  if (total_out <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t ow_u = static_cast<uint32_t>(out_W);
+    const uint32_t oh_u = static_cast<uint32_t>(out_H);
+    const uint32_t c_u = static_cast<uint32_t>(C);
+    ow = u_idx % ow_u;
+    oh = (u_idx / ow_u) % oh_u;
+    c = (u_idx / (oh_u * ow_u)) % c_u;
+    n = u_idx / (c_u * oh_u * ow_u);
+  } else {
+    ow = idx % out_W;
+    oh = (idx / out_W) % out_H;
+    c = (idx / (out_H * out_W)) % C;
+    n = idx / (C * out_H * out_W);
+  }
 
   const T *in_nc = input + (n * C + c) * H * W;
   const T *w_c = weight + c * kH * kW;
@@ -220,10 +769,22 @@ __global__ void DepthwiseConv2dInputGradKernel(
   if (idx >= total_in) {
     return;
   }
-  const int64_t iw = idx % W;
-  const int64_t ih = (idx / W) % H;
-  const int64_t c = (idx / (H * W)) % C;
-  const int64_t n = idx / (C * H * W);
+  int64_t iw, ih, c, n;
+  if (total_in <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t w_u = static_cast<uint32_t>(W);
+    const uint32_t h_u = static_cast<uint32_t>(H);
+    const uint32_t c_u = static_cast<uint32_t>(C);
+    iw = u_idx % w_u;
+    ih = (u_idx / w_u) % h_u;
+    c = (u_idx / (h_u * w_u)) % c_u;
+    n = u_idx / (c_u * h_u * w_u);
+  } else {
+    iw = idx % W;
+    ih = (idx / W) % H;
+    c = (idx / (H * W)) % C;
+    n = idx / (C * H * W);
+  }
 
   const T *dy_nc = grad_output + (n * C + c) * out_H * out_W;
   const T *w_c = weight + c * kH * kW;
@@ -273,11 +834,22 @@ __global__ void DepthwiseConv2dWeightGradKernel(
   const int64_t out_HW = out_H * out_W;
   const int64_t total_per_c = N * out_HW;
   double acc = 0.0;
+  const uint32_t out_hw_u = static_cast<uint32_t>(out_HW);
+  const uint32_t out_w_u = static_cast<uint32_t>(out_W);
   for (int64_t idx = threadIdx.x; idx < total_per_c; idx += BLOCK_SIZE) {
-    const int64_t n = idx / out_HW;
-    const int64_t out_idx = idx % out_HW;
-    const int64_t oh = out_idx / out_W;
-    const int64_t ow = out_idx % out_W;
+    int64_t n, oh, ow;
+    if (total_per_c <= 0x7fffffffLL) {
+      const uint32_t u = static_cast<uint32_t>(idx);
+      n = u / out_hw_u;
+      const uint32_t out_idx = u % out_hw_u;
+      oh = out_idx / out_w_u;
+      ow = out_idx % out_w_u;
+    } else {
+      n = idx / out_HW;
+      const int64_t out_idx = idx % out_HW;
+      oh = out_idx / out_W;
+      ow = out_idx % out_W;
+    }
     const int64_t ih = oh * sH - pH + kh;
     const int64_t iw = ow * sW - pW + kw;
     if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
@@ -491,8 +1063,9 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const int64_t out_HW = out_H * out_W;
   const int64_t total_out = N * C_out * out_HW;
   constexpr int kThreads = 256;
+  const Conv2dAlgo algo = GetConv2dAlgo();
 
-  if (UseNaiveConv2dAlgo()) {
+  if (algo == Conv2dAlgo::kNaive) {
     const int blocks = static_cast<int>((total_out + kThreads - 1) / kThreads);
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
         dtype,
@@ -507,6 +1080,74 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
         "CUDA NaiveConv2dForward");
     return output;
   }
+
+#ifdef USE_CUDNN
+  if (algo == Conv2dAlgo::kCudnn) {
+    cudnnHandle_t handle = GetCudnnHandle(device, cuda_stream);
+    cudnnTensorDescriptor_t x_desc, y_desc;
+    cudnnFilterDescriptor_t w_desc;
+    cudnnConvolutionDescriptor_t conv_desc;
+    CUDNN_CHECK(cudnnCreateTensorDescriptor(&x_desc));
+    CUDNN_CHECK(cudnnCreateTensorDescriptor(&y_desc));
+    CUDNN_CHECK(cudnnCreateFilterDescriptor(&w_desc));
+    CUDNN_CHECK(cudnnCreateConvolutionDescriptor(&conv_desc));
+
+    const cudnnDataType_t cd_dtype = ToCudnnDataType(dtype);
+    CUDNN_CHECK(cudnnSetTensor4dDescriptor(
+        x_desc, CUDNN_TENSOR_NCHW, cd_dtype, static_cast<int>(N),
+        static_cast<int>(C_in), static_cast<int>(H), static_cast<int>(W)));
+    CUDNN_CHECK(cudnnSetTensor4dDescriptor(
+        y_desc, CUDNN_TENSOR_NCHW, cd_dtype, static_cast<int>(N),
+        static_cast<int>(C_out), static_cast<int>(out_H),
+        static_cast<int>(out_W)));
+    CUDNN_CHECK(cudnnSetFilter4dDescriptor(
+        w_desc, cd_dtype, CUDNN_TENSOR_NCHW, static_cast<int>(C_out),
+        static_cast<int>(C_in_g), static_cast<int>(kH), static_cast<int>(kW)));
+    CUDNN_CHECK(cudnnSetConvolution2dDescriptor(
+        conv_desc, static_cast<int>(pH), static_cast<int>(pW),
+        static_cast<int>(sH), static_cast<int>(sW), 1, 1,
+        CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
+    CUDNN_CHECK(
+        cudnnSetConvolutionGroupCount(conv_desc, static_cast<int>(groups)));
+    CUDNN_CHECK(cudnnSetConvolutionMathType(
+        conv_desc,
+        dtype == DataType::kFLOAT32 ? CUDNN_FMA_MATH : CUDNN_DEFAULT_MATH));
+
+    int returned_cnt = 0;
+    cudnnConvolutionFwdAlgoPerf_t perf{};
+    CUDNN_CHECK(cudnnGetConvolutionForwardAlgorithm_v7(
+        handle, x_desc, w_desc, conv_desc, y_desc, 1, &returned_cnt, &perf));
+    size_t ws_bytes = 0;
+    CUDNN_CHECK(cudnnGetConvolutionForwardWorkspaceSize(
+        handle, x_desc, w_desc, conv_desc, y_desc, perf.algo, &ws_bytes));
+    void *ws = GetWorkspacePtr(0, ws_bytes, device);
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    CUDNN_CHECK(cudnnConvolutionForward(
+        handle, &alpha, x_desc, input->DataPtr(), w_desc, weight->DataPtr(),
+        conv_desc, perf.algo, ws, ws_bytes, &beta, y_desc, output->DataPtr()));
+
+    CUDNN_CHECK(cudnnDestroyConvolutionDescriptor(conv_desc));
+    CUDNN_CHECK(cudnnDestroyFilterDescriptor(w_desc));
+    CUDNN_CHECK(cudnnDestroyTensorDescriptor(y_desc));
+    CUDNN_CHECK(cudnnDestroyTensorDescriptor(x_desc));
+
+    if (bias) {
+      const int blocks =
+          static_cast<int>((total_out + kThreads - 1) / kThreads);
+      core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+          dtype,
+          [=]<typename T>() {
+            AddConvBiasKernel<<<blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<T *>(output->DataPtr()),
+                static_cast<const T *>(bias->DataPtr()), total_out, C_out,
+                out_HW);
+          },
+          "CUDA Conv2d AddBias");
+    }
+    return output;
+  }
+#endif
 
   if (groups == C_in && C_out == C_in) {
     const int blocks = static_cast<int>((total_out + kThreads - 1) / kThreads);
@@ -524,12 +1165,149 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
     return output;
   }
 
+  // Winograd F(2x2, 3x3) fast path for standard 3x3 stride-1 pad-1 FP32 convs
+  if ((algo == Conv2dAlgo::kAuto || algo == Conv2dAlgo::kWinograd) &&
+      dtype == DataType::kFLOAT32 && groups == 1 && kH == 3 && kW == 3 &&
+      sH == 1 && sW == 1 && pH == 1 && pW == 1 &&
+      N * ((H + 1) / 2) * ((W + 1) / 2) <= 0x7fffffffLL) {
+    RunWinograd3x3S1P1Fp32(
+        device, cuda_stream, static_cast<const float *>(input->DataPtr()),
+        static_cast<const float *>(weight->DataPtr()),
+        bias ? static_cast<const float *>(bias->DataPtr()) : nullptr,
+        static_cast<float *>(output->DataPtr()), N, C_in, C_out, H, W, false);
+    return output;
+  }
+
   const int64_t C_out_g = C_out / groups;
   const int64_t K = C_in_g * kH * kW;
   const size_t elem_size = kDataTypeToSize.at(dtype);
+  const int64_t M_sp = N * out_HW;
+  const bool is_1x1 =
+      (kH == 1 && kW == 1 && sH == 1 && sW == 1 && pH == 0 && pW == 0);
 
-  if (kH == 1 && kW == 1 && sH == 1 && sW == 1 && pH == 0 && pW == 0 &&
-      groups == 1) {
+  // Coalesced CNHW Single-GEMM fast path (groups == 1)
+  if (algo != Conv2dAlgo::kStridedGemm && groups == 1 && M_sp <= 0x7fffffffLL) {
+    if (N == 1) {
+      const void *a_ptr = input->DataPtr();
+      if (!is_1x1) {
+        const int64_t total_col = K * out_HW;
+        void *col_ws = GetWorkspacePtr(
+            0, static_cast<size_t>(total_col) * elem_size, device);
+        const int col_blocks =
+            static_cast<int>((total_col + kThreads - 1) / kThreads);
+        core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+            dtype,
+            [=]<typename T>() {
+              Im2ColCNHWKernel<<<col_blocks, kThreads, 0, cuda_stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<T *>(col_ws), total_col, 1, C_in, H, W, kH, kW,
+                  pH, pW, sH, sW, out_H, out_W);
+            },
+            "CUDA Conv2d Im2ColCNHW N1");
+        a_ptr = col_ws;
+      }
+      Gemm(device, GemmParams{
+                       .trans_a = GemmTranspose::kNoTranspose,
+                       .trans_b = GemmTranspose::kNoTranspose,
+                       .m = static_cast<int>(out_HW),
+                       .n = static_cast<int>(C_out),
+                       .k = static_cast<int>(K),
+                       .A = a_ptr,
+                       .lda = static_cast<int>(out_HW),
+                       .B = weight->DataPtr(),
+                       .ldb = static_cast<int>(K),
+                       .C = output->DataPtr(),
+                       .ldc = static_cast<int>(out_HW),
+                       .alpha = 1.0f,
+                       .beta = 0.0f,
+                       .batch_count = 1,
+                       .input_dtype = dtype,
+                       .output_dtype = dtype,
+                   });
+      if (bias) {
+        const int blocks =
+            static_cast<int>((total_out + kThreads - 1) / kThreads);
+        core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+            dtype,
+            [=]<typename T>() {
+              AddConvBiasKernel<<<blocks, kThreads, 0, cuda_stream>>>(
+                  static_cast<T *>(output->DataPtr()),
+                  static_cast<const T *>(bias->DataPtr()), total_out, C_out,
+                  out_HW);
+            },
+            "CUDA Conv2d AddBias");
+      }
+      return output;
+    }
+
+    const int64_t total_col = K * M_sp;
+    void *col_cnhw =
+        GetWorkspacePtr(0, static_cast<size_t>(total_col) * elem_size, device);
+    void *y_cnhw =
+        GetWorkspacePtr(1, static_cast<size_t>(total_out) * elem_size, device);
+
+    if (is_1x1) {
+      const int64_t total_in = N * C_in * HW;
+      const int in_blocks =
+          static_cast<int>((total_in + kThreads - 1) / kThreads);
+      core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+          dtype,
+          [=]<typename T>() {
+            TransposeNCHWToCNHWKernel<<<in_blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(input->DataPtr()),
+                static_cast<T *>(col_cnhw), total_in, N, C_in, HW);
+          },
+          "CUDA Conv2d 1x1 NCHW->CNHW");
+    } else {
+      const int col_blocks =
+          static_cast<int>((total_col + kThreads - 1) / kThreads);
+      core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+          dtype,
+          [=]<typename T>() {
+            Im2ColCNHWKernel<<<col_blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(input->DataPtr()),
+                static_cast<T *>(col_cnhw), total_col, N, C_in, H, W, kH, kW,
+                pH, pW, sH, sW, out_H, out_W);
+          },
+          "CUDA Conv2d Im2ColCNHW");
+    }
+
+    Gemm(device, GemmParams{
+                     .trans_a = GemmTranspose::kNoTranspose,
+                     .trans_b = GemmTranspose::kNoTranspose,
+                     .m = static_cast<int>(M_sp),
+                     .n = static_cast<int>(C_out),
+                     .k = static_cast<int>(K),
+                     .A = col_cnhw,
+                     .lda = static_cast<int>(M_sp),
+                     .B = weight->DataPtr(),
+                     .ldb = static_cast<int>(K),
+                     .C = y_cnhw,
+                     .ldc = static_cast<int>(M_sp),
+                     .alpha = 1.0f,
+                     .beta = 0.0f,
+                     .batch_count = 1,
+                     .input_dtype = dtype,
+                     .output_dtype = dtype,
+                 });
+
+    const int out_blocks =
+        static_cast<int>((total_out + kThreads - 1) / kThreads);
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          TransposeCNHWToNCHWBiasKernel<<<out_blocks, kThreads, 0,
+                                          cuda_stream>>>(
+              static_cast<const T *>(y_cnhw),
+              bias ? static_cast<const T *>(bias->DataPtr()) : nullptr,
+              static_cast<T *>(output->DataPtr()), total_out, N, C_out, out_HW);
+        },
+        "CUDA Conv2d CNHW->NCHW+Bias");
+    return output;
+  }
+
+  // Fallback for groups > 1 or explicit strided_gemm ablation mode
+  if (is_1x1 && groups == 1) {
     Gemm(device, GemmParams{
                      .trans_a = GemmTranspose::kNoTranspose,
                      .trans_b = GemmTranspose::kNoTranspose,
@@ -552,9 +1330,9 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                      .output_dtype = dtype,
                  });
   } else {
-    auto col = std::make_shared<Tensor>(
-        std::vector<int64_t>{N, C_in * kH * kW, out_HW}, dtype, device);
     const int64_t total_col = N * C_in * kH * kW * out_HW;
+    void *col_ptr =
+        GetWorkspacePtr(0, static_cast<size_t>(total_col) * elem_size, device);
     const int col_blocks =
         static_cast<int>((total_col + kThreads - 1) / kThreads);
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
@@ -562,36 +1340,39 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
         [=]<typename T>() {
           Im2ColBatchedKernel<<<col_blocks, kThreads, 0, cuda_stream>>>(
               static_cast<const T *>(input->DataPtr()),
-              static_cast<T *>(col->DataPtr()), total_col, C_in, H, W, kH, kW,
-              pH, pW, sH, sW, out_H, out_W);
+              static_cast<T *>(col_ptr), total_col, C_in, H, W, kH, kW, pH, pW,
+              sH, sW, out_H, out_W);
         },
         "CUDA Conv2d Im2Col");
 
-    const uint8_t *col_bytes = static_cast<const uint8_t *>(col->DataPtr());
+    const uint8_t *col_bytes = static_cast<const uint8_t *>(col_ptr);
     const uint8_t *w_bytes = static_cast<const uint8_t *>(weight->DataPtr());
     uint8_t *y_bytes = static_cast<uint8_t *>(output->DataPtr());
     for (int64_t g = 0; g < groups; ++g) {
-      Gemm(device, GemmParams{
-                       .trans_a = GemmTranspose::kNoTranspose,
-                       .trans_b = GemmTranspose::kNoTranspose,
-                       .m = static_cast<int>(out_HW),
-                       .n = static_cast<int>(C_out_g),
-                       .k = static_cast<int>(K),
-                       .A = col_bytes + g * K * out_HW * elem_size,
-                       .lda = static_cast<int>(out_HW),
-                       .B = w_bytes + g * C_out_g * K * elem_size,
-                       .ldb = static_cast<int>(K),
-                       .C = y_bytes + g * C_out_g * out_HW * elem_size,
-                       .ldc = static_cast<int>(out_HW),
-                       .alpha = 1.0f,
-                       .beta = 0.0f,
-                       .batch_count = static_cast<int>(N),
-                       .stride_a = static_cast<long long>(groups * K * out_HW),
-                       .stride_b = 0,
-                       .stride_c = static_cast<long long>(C_out * out_HW),
-                       .input_dtype = dtype,
-                       .output_dtype = dtype,
-                   });
+      Gemm(
+          device,
+          GemmParams{
+              .trans_a = GemmTranspose::kNoTranspose,
+              .trans_b = GemmTranspose::kNoTranspose,
+              .m = static_cast<int>(out_HW),
+              .n = static_cast<int>(C_out_g),
+              .k = static_cast<int>(K),
+              .A = col_bytes + g * K * out_HW * elem_size,
+              .lda = static_cast<int>(out_HW),
+              .B = w_bytes + g * C_out_g * K * elem_size,
+              .ldb = static_cast<int>(K),
+              .C = y_bytes + g * C_out_g * out_HW * elem_size,
+              .ldc = static_cast<int>(out_HW),
+              .alpha = 1.0f,
+              .beta = 0.0f,
+              .batch_count = static_cast<int>(N),
+              .stride_a =
+                  N == 1 ? 0LL : static_cast<long long>(groups * K * out_HW),
+              .stride_b = 0,
+              .stride_c = N == 1 ? 0LL : static_cast<long long>(C_out * out_HW),
+              .input_dtype = dtype,
+              .output_dtype = dtype,
+          });
     }
   }
 
@@ -643,6 +1424,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
   const int64_t C_out_g = C_out / groups;
   const int64_t K = C_in_g * kH * kW;
   const int64_t total_in = N * C_in * HW;
+  const int64_t total_out = N * C_out * out_HW;
 
   const auto device = input->GetDevice();
   const auto dtype = input->Dtype();
@@ -659,6 +1441,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
               ->GetStream(device))
           ->cuda_stream();
   constexpr int kThreads = 256;
+  const Conv2dAlgo algo = GetConv2dAlgo();
 
   if (has_bias) {
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
@@ -672,7 +1455,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
         "CUDA Conv2d BiasGrad");
   }
 
-  if (UseNaiveConv2dAlgo()) {
+  if (algo == Conv2dAlgo::kNaive) {
     const int dx_blocks =
         static_cast<int>((total_in + kThreads - 1) / kThreads);
     const int dw_blocks = static_cast<int>(C_out * C_in_g * kH * kW);
@@ -694,6 +1477,75 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
         "CUDA NaiveConv2dBackward");
     return {grad_input, grad_weight, grad_bias};
   }
+
+#ifdef USE_CUDNN
+  if (algo == Conv2dAlgo::kCudnn) {
+    cudnnHandle_t handle = GetCudnnHandle(device, cuda_stream);
+    cudnnTensorDescriptor_t x_desc, dy_desc;
+    cudnnFilterDescriptor_t w_desc;
+    cudnnConvolutionDescriptor_t conv_desc;
+    CUDNN_CHECK(cudnnCreateTensorDescriptor(&x_desc));
+    CUDNN_CHECK(cudnnCreateTensorDescriptor(&dy_desc));
+    CUDNN_CHECK(cudnnCreateFilterDescriptor(&w_desc));
+    CUDNN_CHECK(cudnnCreateConvolutionDescriptor(&conv_desc));
+
+    const cudnnDataType_t cd_dtype = ToCudnnDataType(dtype);
+    CUDNN_CHECK(cudnnSetTensor4dDescriptor(
+        x_desc, CUDNN_TENSOR_NCHW, cd_dtype, static_cast<int>(N),
+        static_cast<int>(C_in), static_cast<int>(H), static_cast<int>(W)));
+    CUDNN_CHECK(cudnnSetTensor4dDescriptor(
+        dy_desc, CUDNN_TENSOR_NCHW, cd_dtype, static_cast<int>(N),
+        static_cast<int>(C_out), static_cast<int>(out_H),
+        static_cast<int>(out_W)));
+    CUDNN_CHECK(cudnnSetFilter4dDescriptor(
+        w_desc, cd_dtype, CUDNN_TENSOR_NCHW, static_cast<int>(C_out),
+        static_cast<int>(C_in_g), static_cast<int>(kH), static_cast<int>(kW)));
+    CUDNN_CHECK(cudnnSetConvolution2dDescriptor(
+        conv_desc, static_cast<int>(pH), static_cast<int>(pW),
+        static_cast<int>(sH), static_cast<int>(sW), 1, 1,
+        CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
+    CUDNN_CHECK(
+        cudnnSetConvolutionGroupCount(conv_desc, static_cast<int>(groups)));
+    CUDNN_CHECK(cudnnSetConvolutionMathType(
+        conv_desc,
+        dtype == DataType::kFLOAT32 ? CUDNN_FMA_MATH : CUDNN_DEFAULT_MATH));
+
+    int cnt_dx = 0;
+    cudnnConvolutionBwdDataAlgoPerf_t perf_dx{};
+    CUDNN_CHECK(cudnnGetConvolutionBackwardDataAlgorithm_v7(
+        handle, w_desc, dy_desc, conv_desc, x_desc, 1, &cnt_dx, &perf_dx));
+    size_t ws_dx = 0;
+    CUDNN_CHECK(cudnnGetConvolutionBackwardDataWorkspaceSize(
+        handle, w_desc, dy_desc, conv_desc, x_desc, perf_dx.algo, &ws_dx));
+
+    int cnt_dw = 0;
+    cudnnConvolutionBwdFilterAlgoPerf_t perf_dw{};
+    CUDNN_CHECK(cudnnGetConvolutionBackwardFilterAlgorithm_v7(
+        handle, x_desc, dy_desc, conv_desc, w_desc, 1, &cnt_dw, &perf_dw));
+    size_t ws_dw = 0;
+    CUDNN_CHECK(cudnnGetConvolutionBackwardFilterWorkspaceSize(
+        handle, x_desc, dy_desc, conv_desc, w_desc, perf_dw.algo, &ws_dw));
+
+    const size_t ws_bytes = std::max(ws_dx, ws_dw);
+    void *ws = GetWorkspacePtr(0, ws_bytes, device);
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    CUDNN_CHECK(cudnnConvolutionBackwardData(
+        handle, &alpha, w_desc, weight->DataPtr(), dy_desc,
+        grad_output->DataPtr(), conv_desc, perf_dx.algo, ws, ws_bytes, &beta,
+        x_desc, grad_input->DataPtr()));
+    CUDNN_CHECK(cudnnConvolutionBackwardFilter(
+        handle, &alpha, x_desc, input->DataPtr(), dy_desc,
+        grad_output->DataPtr(), conv_desc, perf_dw.algo, ws, ws_bytes, &beta,
+        w_desc, grad_weight->DataPtr()));
+
+    CUDNN_CHECK(cudnnDestroyConvolutionDescriptor(conv_desc));
+    CUDNN_CHECK(cudnnDestroyFilterDescriptor(w_desc));
+    CUDNN_CHECK(cudnnDestroyTensorDescriptor(dy_desc));
+    CUDNN_CHECK(cudnnDestroyTensorDescriptor(x_desc));
+    return {grad_input, grad_weight, grad_bias};
+  }
+#endif
 
   if (groups == C_in && C_out == C_in) {
     const int dx_blocks =
@@ -720,45 +1572,216 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
   }
 
   const size_t elem_size = kDataTypeToSize.at(dtype);
+  const int64_t M_sp = N * out_HW;
+  const bool is_1x1 =
+      (kH == 1 && kW == 1 && sH == 1 && sW == 1 && pH == 0 && pW == 0);
+
+  // Coalesced CNHW Single-GEMM (+ Winograd F(2x2, 3x3) dX) fast path for
+  // groups=1
+  if (algo != Conv2dAlgo::kStridedGemm && groups == 1 && M_sp <= 0x7fffffffLL) {
+    const bool use_winograd_dx =
+        ((algo == Conv2dAlgo::kAuto || algo == Conv2dAlgo::kWinograd) &&
+         dtype == DataType::kFLOAT32 && kH == 3 && kW == 3 && sH == 1 &&
+         sW == 1 && pH == 1 && pW == 1 && H == out_H && W == out_W &&
+         N * ((H + 1) / 2) * ((W + 1) / 2) <= 0x7fffffffLL);
+
+    if (use_winograd_dx) {
+      RunWinograd3x3S1P1Fp32(device, cuda_stream,
+                             static_cast<const float *>(grad_output->DataPtr()),
+                             static_cast<const float *>(weight->DataPtr()),
+                             nullptr,
+                             static_cast<float *>(grad_input->DataPtr()), N,
+                             C_out, C_in, H, W, true);
+    }
+
+    const int64_t total_col = K * M_sp;
+    const void *col_cnhw = nullptr;
+    void *ws0 = nullptr;
+    if (is_1x1 && N == 1) {
+      col_cnhw = input->DataPtr();
+    } else {
+      ws0 = GetWorkspacePtr(0, static_cast<size_t>(total_col) * elem_size,
+                            device);
+      if (is_1x1) {
+        const int in_blocks =
+            static_cast<int>((total_in + kThreads - 1) / kThreads);
+        core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+            dtype,
+            [=]<typename T>() {
+              TransposeNCHWToCNHWKernel<<<in_blocks, kThreads, 0,
+                                          cuda_stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<T *>(ws0), total_in, N, C_in, HW);
+            },
+            "CUDA Conv2dBackward 1x1 NCHW->CNHW");
+      } else {
+        const int col_blocks =
+            static_cast<int>((total_col + kThreads - 1) / kThreads);
+        core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+            dtype,
+            [=]<typename T>() {
+              Im2ColCNHWKernel<<<col_blocks, kThreads, 0, cuda_stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<T *>(ws0), total_col, N, C_in, H, W, kH, kW, pH,
+                  pW, sH, sW, out_H, out_W);
+            },
+            "CUDA Conv2dBackward Im2ColCNHW");
+      }
+      col_cnhw = ws0;
+    }
+
+    const void *dy_cnhw = grad_output->DataPtr();
+    if (N > 1) {
+      void *ws1 = GetWorkspacePtr(1, static_cast<size_t>(total_out) * elem_size,
+                                  device);
+      const int dy_blocks =
+          static_cast<int>((total_out + kThreads - 1) / kThreads);
+      core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+          dtype,
+          [=]<typename T>() {
+            TransposeNCHWToCNHWKernel<<<dy_blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(grad_output->DataPtr()),
+                static_cast<T *>(ws1), total_out, N, C_out, out_HW);
+          },
+          "CUDA Conv2dBackward dY NCHW->CNHW");
+      dy_cnhw = ws1;
+    }
+
+    // Single-GEMM dW: grad_weight [C_out, K] = dy_cnhw [C_out, M_sp] *
+    // col_cnhw^T [M_sp, K]
+    Gemm(device, GemmParams{
+                     .trans_a = GemmTranspose::kTranspose,
+                     .trans_b = GemmTranspose::kNoTranspose,
+                     .m = static_cast<int>(K),
+                     .n = static_cast<int>(C_out),
+                     .k = static_cast<int>(M_sp),
+                     .A = col_cnhw,
+                     .lda = static_cast<int>(M_sp),
+                     .B = dy_cnhw,
+                     .ldb = static_cast<int>(M_sp),
+                     .C = grad_weight->DataPtr(),
+                     .ldc = static_cast<int>(K),
+                     .alpha = 1.0f,
+                     .beta = 0.0f,
+                     .batch_count = 1,
+                     .input_dtype = dtype,
+                     .output_dtype = dtype,
+                 });
+
+    if (!use_winograd_dx) {
+      if (is_1x1 && N == 1) {
+        Gemm(device, GemmParams{
+                         .trans_a = GemmTranspose::kNoTranspose,
+                         .trans_b = GemmTranspose::kTranspose,
+                         .m = static_cast<int>(out_HW),
+                         .n = static_cast<int>(C_in),
+                         .k = static_cast<int>(C_out),
+                         .A = dy_cnhw,
+                         .lda = static_cast<int>(out_HW),
+                         .B = weight->DataPtr(),
+                         .ldb = static_cast<int>(C_in),
+                         .C = grad_input->DataPtr(),
+                         .ldc = static_cast<int>(out_HW),
+                         .alpha = 1.0f,
+                         .beta = 0.0f,
+                         .batch_count = 1,
+                         .input_dtype = dtype,
+                         .output_dtype = dtype,
+                     });
+      } else {
+        // Reuse ws0 for dcol_cnhw since col_cnhw is no longer needed
+        void *dcol_cnhw = GetWorkspacePtr(
+            0, static_cast<size_t>(total_col) * elem_size, device);
+        Gemm(device, GemmParams{
+                         .trans_a = GemmTranspose::kNoTranspose,
+                         .trans_b = GemmTranspose::kTranspose,
+                         .m = static_cast<int>(M_sp),
+                         .n = static_cast<int>(K),
+                         .k = static_cast<int>(C_out),
+                         .A = dy_cnhw,
+                         .lda = static_cast<int>(M_sp),
+                         .B = weight->DataPtr(),
+                         .ldb = static_cast<int>(K),
+                         .C = dcol_cnhw,
+                         .ldc = static_cast<int>(M_sp),
+                         .alpha = 1.0f,
+                         .beta = 0.0f,
+                         .batch_count = 1,
+                         .input_dtype = dtype,
+                         .output_dtype = dtype,
+                     });
+        const int dx_blocks =
+            static_cast<int>((total_in + kThreads - 1) / kThreads);
+        if (is_1x1) {
+          core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+              dtype,
+              [=]<typename T>() {
+                TransposeCNHWToNCHWBiasKernel<<<dx_blocks, kThreads, 0,
+                                                cuda_stream>>>(
+                    static_cast<const T *>(dcol_cnhw),
+                    static_cast<const T *>(nullptr),
+                    static_cast<T *>(grad_input->DataPtr()), total_in, N, C_in,
+                    HW);
+              },
+              "CUDA Conv2dBackward 1x1 CNHW->NCHW");
+        } else {
+          core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+              dtype,
+              [=]<typename T>() {
+                Col2ImCNHWKernel<<<dx_blocks, kThreads, 0, cuda_stream>>>(
+                    static_cast<const T *>(dcol_cnhw),
+                    static_cast<T *>(grad_input->DataPtr()), total_in, N, C_in,
+                    H, W, kH, kW, pH, pW, sH, sW, out_H, out_W);
+              },
+              "CUDA Conv2dBackward Col2ImCNHW");
+        }
+      }
+    }
+
+    return {grad_input, grad_weight, grad_bias};
+  }
+
+  // Fallback for groups > 1 or explicit strided_gemm ablation mode
   const uint8_t *w_bytes = static_cast<const uint8_t *>(weight->DataPtr());
   const uint8_t *dy_bytes =
       static_cast<const uint8_t *>(grad_output->DataPtr());
   uint8_t *dw_bytes = static_cast<uint8_t *>(grad_weight->DataPtr());
 
-  if (kH == 1 && kW == 1 && sH == 1 && sW == 1 && pH == 0 && pW == 0 &&
-      groups == 1) {
-    Gemm(device, GemmParams{
-                     .trans_a = GemmTranspose::kNoTranspose,
-                     .trans_b = GemmTranspose::kTranspose,
-                     .m = static_cast<int>(out_HW),
-                     .n = static_cast<int>(C_in),
-                     .k = static_cast<int>(C_out),
-                     .A = dy_bytes,
-                     .lda = static_cast<int>(out_HW),
-                     .B = w_bytes,
-                     .ldb = static_cast<int>(C_in),
-                     .C = grad_input->DataPtr(),
-                     .ldc = static_cast<int>(out_HW),
-                     .alpha = 1.0f,
-                     .beta = 0.0f,
-                     .batch_count = static_cast<int>(N),
-                     .stride_a = static_cast<long long>(C_out * out_HW),
-                     .stride_b = 0,
-                     .stride_c = static_cast<long long>(C_in * HW),
-                     .input_dtype = dtype,
-                     .output_dtype = dtype,
-                 });
+  if (is_1x1 && groups == 1) {
+    Gemm(device,
+         GemmParams{
+             .trans_a = GemmTranspose::kNoTranspose,
+             .trans_b = GemmTranspose::kTranspose,
+             .m = static_cast<int>(out_HW),
+             .n = static_cast<int>(C_in),
+             .k = static_cast<int>(C_out),
+             .A = dy_bytes,
+             .lda = static_cast<int>(out_HW),
+             .B = w_bytes,
+             .ldb = static_cast<int>(C_in),
+             .C = grad_input->DataPtr(),
+             .ldc = static_cast<int>(out_HW),
+             .alpha = 1.0f,
+             .beta = 0.0f,
+             .batch_count = static_cast<int>(N),
+             .stride_a = N == 1 ? 0LL : static_cast<long long>(C_out * out_HW),
+             .stride_b = 0,
+             .stride_c = N == 1 ? 0LL : static_cast<long long>(C_in * HW),
+             .input_dtype = dtype,
+             .output_dtype = dtype,
+         });
 
     const uint8_t *x_bytes = static_cast<const uint8_t *>(input->DataPtr());
     const int64_t num_w = C_out * C_in;
     const int64_t max_chunk = std::max<int64_t>(
-        1, (128LL * 1024 * 1024) / std::max<int64_t>(1, num_w * elem_size));
+        1, (128LL * 1024 * 1024) /
+               std::max<int64_t>(1, num_w * static_cast<int64_t>(elem_size)));
     const int64_t chunk_cap = std::min<int64_t>(N, max_chunk);
-    std::shared_ptr<Tensor> dw_ws;
-    if (chunk_cap > 1) {
-      dw_ws = std::make_shared<Tensor>(
-          std::vector<int64_t>{chunk_cap, C_out, C_in}, dtype, device);
-    }
+    void *dw_ws =
+        chunk_cap > 1
+            ? GetWorkspacePtr(
+                  0, static_cast<size_t>(chunk_cap * num_w) * elem_size, device)
+            : nullptr;
     const int w_blocks = static_cast<int>((num_w + kThreads - 1) / kThreads);
     for (int64_t start = 0; start < N; start += chunk_cap) {
       const int64_t cur_chunk = std::min<int64_t>(chunk_cap, N - start);
@@ -792,7 +1815,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
                          .lda = static_cast<int>(out_HW),
                          .B = dy_bytes + start * C_out * out_HW * elem_size,
                          .ldb = static_cast<int>(out_HW),
-                         .C = dw_ws->DataPtr(),
+                         .C = dw_ws,
                          .ldc = static_cast<int>(C_in),
                          .alpha = 1.0f,
                          .beta = 0.0f,
@@ -808,7 +1831,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
             dtype,
             [=]<typename T>() {
               ReduceDwBatchSumKernel<<<w_blocks, kThreads, 0, cuda_stream>>>(
-                  static_cast<const T *>(dw_ws->DataPtr()),
+                  static_cast<const T *>(dw_ws),
                   static_cast<T *>(grad_weight->DataPtr()), cur_chunk, num_w,
                   accumulate);
             },
@@ -818,59 +1841,64 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
     return {grad_input, grad_weight, grad_bias};
   }
 
-  auto col = std::make_shared<Tensor>(
-      std::vector<int64_t>{N, C_in * kH * kW, out_HW}, dtype, device);
-  auto dcol = std::make_shared<Tensor>(
-      std::vector<int64_t>{N, C_in * kH * kW, out_HW}, dtype, device);
   const int64_t total_col = N * C_in * kH * kW * out_HW;
+  const size_t col_bytes_sz = static_cast<size_t>(total_col) * elem_size;
+  const size_t col_aligned = ((col_bytes_sz + 255) / 256) * 256;
+  const int64_t num_w_g = C_out_g * K;
+  const int64_t max_chunk_g = std::max<int64_t>(
+      1, (128LL * 1024 * 1024) /
+             std::max<int64_t>(1, num_w_g * static_cast<int64_t>(elem_size)));
+  const int64_t chunk_cap_g = std::min<int64_t>(N, max_chunk_g);
+  const size_t dw_ws_bytes =
+      chunk_cap_g > 1 ? static_cast<size_t>(chunk_cap_g * num_w_g) * elem_size
+                      : 0;
+
+  auto *ws0_bytes = static_cast<uint8_t *>(
+      GetWorkspacePtr(0, col_aligned + col_bytes_sz, device));
+  void *col_ptr = ws0_bytes;
+  void *dcol_ptr = ws0_bytes + col_aligned;
+  void *dw_ws_g =
+      dw_ws_bytes > 0 ? GetWorkspacePtr(1, dw_ws_bytes, device) : nullptr;
+
   const int col_blocks =
       static_cast<int>((total_col + kThreads - 1) / kThreads);
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
         Im2ColBatchedKernel<<<col_blocks, kThreads, 0, cuda_stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(col->DataPtr()), total_col, C_in, H, W, kH, kW, pH,
-            pW, sH, sW, out_H, out_W);
+            static_cast<const T *>(input->DataPtr()), static_cast<T *>(col_ptr),
+            total_col, C_in, H, W, kH, kW, pH, pW, sH, sW, out_H, out_W);
       },
       "CUDA Conv2dBackward Im2Col");
 
-  const uint8_t *col_bytes = static_cast<const uint8_t *>(col->DataPtr());
-  uint8_t *dcol_bytes = static_cast<uint8_t *>(dcol->DataPtr());
-
-  const int64_t num_w_g = C_out_g * K;
-  const int64_t max_chunk_g = std::max<int64_t>(
-      1, (128LL * 1024 * 1024) / std::max<int64_t>(1, num_w_g * elem_size));
-  const int64_t chunk_cap_g = std::min<int64_t>(N, max_chunk_g);
-  std::shared_ptr<Tensor> dw_ws_g;
-  if (chunk_cap_g > 1) {
-    dw_ws_g = std::make_shared<Tensor>(
-        std::vector<int64_t>{chunk_cap_g, C_out_g, K}, dtype, device);
-  }
+  const uint8_t *col_bytes = static_cast<const uint8_t *>(col_ptr);
+  uint8_t *dcol_bytes = static_cast<uint8_t *>(dcol_ptr);
   const int wg_blocks = static_cast<int>((num_w_g + kThreads - 1) / kThreads);
 
   for (int64_t g = 0; g < groups; ++g) {
-    Gemm(device, GemmParams{
-                     .trans_a = GemmTranspose::kNoTranspose,
-                     .trans_b = GemmTranspose::kTranspose,
-                     .m = static_cast<int>(out_HW),
-                     .n = static_cast<int>(K),
-                     .k = static_cast<int>(C_out_g),
-                     .A = dy_bytes + g * C_out_g * out_HW * elem_size,
-                     .lda = static_cast<int>(out_HW),
-                     .B = w_bytes + g * C_out_g * K * elem_size,
-                     .ldb = static_cast<int>(K),
-                     .C = dcol_bytes + g * K * out_HW * elem_size,
-                     .ldc = static_cast<int>(out_HW),
-                     .alpha = 1.0f,
-                     .beta = 0.0f,
-                     .batch_count = static_cast<int>(N),
-                     .stride_a = static_cast<long long>(C_out * out_HW),
-                     .stride_b = 0,
-                     .stride_c = static_cast<long long>(groups * K * out_HW),
-                     .input_dtype = dtype,
-                     .output_dtype = dtype,
-                 });
+    Gemm(device,
+         GemmParams{
+             .trans_a = GemmTranspose::kNoTranspose,
+             .trans_b = GemmTranspose::kTranspose,
+             .m = static_cast<int>(out_HW),
+             .n = static_cast<int>(K),
+             .k = static_cast<int>(C_out_g),
+             .A = dy_bytes + g * C_out_g * out_HW * elem_size,
+             .lda = static_cast<int>(out_HW),
+             .B = w_bytes + g * C_out_g * K * elem_size,
+             .ldb = static_cast<int>(K),
+             .C = dcol_bytes + g * K * out_HW * elem_size,
+             .ldc = static_cast<int>(out_HW),
+             .alpha = 1.0f,
+             .beta = 0.0f,
+             .batch_count = static_cast<int>(N),
+             .stride_a = N == 1 ? 0LL : static_cast<long long>(C_out * out_HW),
+             .stride_b = 0,
+             .stride_c =
+                 N == 1 ? 0LL : static_cast<long long>(groups * K * out_HW),
+             .input_dtype = dtype,
+             .output_dtype = dtype,
+         });
 
     for (int64_t start = 0; start < N; start += chunk_cap_g) {
       const int64_t cur_chunk = std::min<int64_t>(chunk_cap_g, N - start);
@@ -908,7 +1936,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
                  .B = dy_bytes +
                       (start * C_out + g * C_out_g) * out_HW * elem_size,
                  .ldb = static_cast<int>(out_HW),
-                 .C = dw_ws_g->DataPtr(),
+                 .C = dw_ws_g,
                  .ldc = static_cast<int>(K),
                  .alpha = 1.0f,
                  .beta = 0.0f,
@@ -925,7 +1953,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
             dtype,
             [=]<typename T>() {
               ReduceDwBatchSumKernel<<<wg_blocks, kThreads, 0, cuda_stream>>>(
-                  static_cast<const T *>(dw_ws_g->DataPtr()),
+                  static_cast<const T *>(dw_ws_g),
                   static_cast<T *>(grad_weight->DataPtr()) + gw_offset,
                   cur_chunk, num_w_g, accumulate);
             },
@@ -939,7 +1967,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
       dtype,
       [=]<typename T>() {
         Col2ImBatchedKernel<<<dx_blocks, kThreads, 0, cuda_stream>>>(
-            static_cast<const T *>(dcol->DataPtr()),
+            static_cast<const T *>(dcol_ptr),
             static_cast<T *>(grad_input->DataPtr()), total_in, C_in, H, W, kH,
             kW, pH, pW, sH, sW, out_H, out_W);
       },

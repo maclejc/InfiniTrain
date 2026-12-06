@@ -205,6 +205,34 @@ def save_itvt(path: str, tensors: Dict[str, torch.Tensor]) -> None:
             f.write(arr.tobytes())
 
 
+def save_ckpt(path: str, tensors: Dict[str, torch.Tensor]) -> None:
+    """Export state_dict in InfiniTrain native Checkpoint::SaveStateDictFile (CKPT v1) binary format."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    ckpt_magic = 0x54504B43  # 'CKPT'
+    ckpt_version = 1
+    with open(path, "wb") as f:
+        f.write(struct.pack("<III", ckpt_magic, ckpt_version, len(tensors)))
+        for name, t in tensors.items():
+            name_b = name.encode("utf-8")
+            f.write(struct.pack("<I", len(name_b)))
+            f.write(name_b)
+            t_cpu = t.detach().cpu().contiguous()
+            if t_cpu.dtype == torch.int64:
+                dtype_code = 8  # infini_train::DataType::kINT64
+                arr = t_cpu.numpy().astype(np.int64, copy=False)
+            else:
+                dtype_code = 11  # infini_train::DataType::kFLOAT32
+                arr = t_cpu.numpy().astype(np.float32, copy=False)
+            if arr.ndim == 0:
+                arr = arr.reshape(1)
+            f.write(struct.pack("<bI", dtype_code, arr.ndim))
+            for d in arr.shape:
+                f.write(struct.pack("<q", int(d)))
+            raw = arr.tobytes()
+            f.write(struct.pack("<Q", len(raw)))
+            f.write(raw)
+
+
 def read_itvt(path: str) -> Dict[str, np.ndarray]:
     with open(path, "rb") as f:
         magic = f.read(4)
@@ -676,6 +704,104 @@ def align_models(
             }
         )
 
+        # Strict kink-free TRAIN mode full-model forward + backward + BN EMA + SGD step
+        # loaded from InfiniTrain native CKPT binary format (Checkpoint::LoadStateDictFile):
+        torch.manual_seed(2027)
+        m_tr = build_model(model_name, config_path).to(device)
+        x_tr = torch.randn(8, 3, 32, 32, device=device)
+        t_tr = torch.randint(0, 10, (8,), device=device, dtype=torch.int64)
+        with torch.no_grad():
+            bshift = 2.0 if model_name == "resnet18" else 1.5
+            for mod in m_tr.modules():
+                if isinstance(mod, nn.BatchNorm2d):
+                    mod.bias.fill_(bshift)
+                    mod.weight.fill_(0.1)
+        m_tr.train(True)
+        tr_dir = os.path.join(tmp_root, f"{device}_{model_name}_train_ckpt_step")
+        os.makedirs(tr_dir, exist_ok=True)
+        save_ckpt(os.path.join(tr_dir, "weights.ckpt"), m_tr.state_dict())
+        save_itvt(os.path.join(tr_dir, "input.bin"), {"x": x_tr, "target": t_tr})
+        write_manifest(
+            os.path.join(tr_dir, "manifest.txt"),
+            {
+                "mode": "model_step",
+                "model": model_name,
+                "training": 1,
+                "do_step": 1,
+                "lr": 0.1,
+                "momentum": 0.9,
+                "weight_decay": 5e-4,
+            },
+        )
+        opt_tr = torch.optim.SGD(
+            m_tr.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4
+        )
+        opt_tr.zero_grad()
+        tr_logits = m_tr(x_tr)
+        tr_loss = nn.functional.cross_entropy(tr_logits, t_tr)
+        tr_loss.backward()
+        tr_grads_pt = {
+            n: p.grad.detach().cpu().numpy().copy() for n, p in m_tr.named_parameters()
+        }
+        opt_tr.step()
+        run_infinitrain_align(binary, config_path, device, tr_dir)
+        out_tr = read_itvt(os.path.join(tr_dir, "out.bin"))
+        tr_m_logits = compute_metrics(
+            out_tr["logits"], tr_logits.detach().cpu().numpy()
+        )
+        tr_m_loss = compute_metrics(
+            out_tr["loss"], np.array([float(tr_loss.item())], dtype=np.float32)
+        )
+        tr_m_global_grad = compute_metrics(
+            np.concatenate([out_tr[f"grad.{n}"].ravel() for n in tr_grads_pt]),
+            np.concatenate([g_pt.ravel() for g_pt in tr_grads_pt.values()]),
+        )
+        tr_max_nontrivial_grad_rel = 0.0
+        for n, g_pt in tr_grads_pt.items():
+            gm = compute_metrics(out_tr[f"grad.{n}"], g_pt)
+            # BN bias preceding 1x1-Conv + BN(train=True) has analytically zero gradient (~1e-10 noise)
+            assert (
+                gm["rel_l2"] <= grad_tol or gm["max_abs"] <= 1e-6
+            ), f"{model_name} {device} train_ckpt grad {n}: {gm}"
+            if np.linalg.norm(g_pt) >= 1e-4:
+                tr_max_nontrivial_grad_rel = max(
+                    tr_max_nontrivial_grad_rel, gm["rel_l2"]
+                )
+        tr_max_upd = max(
+            compute_metrics(out_tr[f"updated.{n}"], p.detach().cpu().numpy())["max_abs"]
+            for n, p in m_tr.named_parameters()
+        )
+        tr_max_buf = max(
+            compute_metrics(out_tr[f"buf.{bn}"], b.detach().cpu().numpy())["max_abs"]
+            for bn, b in m_tr.named_buffers()
+            if "num_batches_tracked" not in bn
+        )
+        assert tr_m_logits["max_abs"] <= logits_tol, f"train_ckpt logits: {tr_m_logits}"
+        assert tr_m_logits["rel_l2"] <= 1e-4, f"train_ckpt logits rel: {tr_m_logits}"
+        assert tr_m_loss["max_abs"] <= 1e-5, f"train_ckpt loss: {tr_m_loss}"
+        assert (
+            tr_m_global_grad["rel_l2"] <= grad_tol
+        ), f"{model_name} {device} train_ckpt global_grad={tr_m_global_grad}"
+        assert (
+            tr_max_upd <= 1e-5
+        ), f"{model_name} {device} train_ckpt SGD updated param max_abs={tr_max_upd}"
+        assert (
+            tr_max_buf <= 1e-5
+        ), f"{model_name} {device} train_ckpt BN buffer max_abs={tr_max_buf}"
+        results.append(
+            {
+                "suite": "train_ckpt_sgd_step",
+                "name": f"{model_name}_train_ckpt_sgd_step",
+                "device": device,
+                "logits": tr_m_logits,
+                "loss_abs": tr_m_loss["max_abs"],
+                "global_grad": tr_m_global_grad,
+                "max_nontrivial_grad_rel_l2": tr_max_nontrivial_grad_rel,
+                "max_updated_param_abs": tr_max_upd,
+                "max_bn_buf_abs": tr_max_buf,
+            }
+        )
+
         # 10-step identical mini-batch training trajectory alignment (real CIFAR-10 if available)
         torch.manual_seed(777)
         m_multi = build_model(model_name, config_path).to(device)
@@ -873,7 +999,17 @@ def main() -> None:
     parser.add_argument(
         "--model", default="resnet18", choices=["resnet18", "mobilenet_v2"]
     )
-    parser.add_argument("--export_weights", default="", help="Export ITVT weights path")
+    parser.add_argument(
+        "--export_weights",
+        default="",
+        help="Export weights path (.ckpt for native InfiniTrain CKPT format, .bin for ITVT format)",
+    )
+    parser.add_argument(
+        "--export_format",
+        default="auto",
+        choices=["auto", "ckpt", "itvt"],
+        help="Binary weight format when --export_weights is specified",
+    )
     parser.add_argument(
         "--cpu_bin", default=os.path.join(repo_root, "build", "cpu", "cifar10")
     )
@@ -889,9 +1025,17 @@ def main() -> None:
     if args.export_weights:
         torch.manual_seed(42)
         m = build_model(args.model, args.config)
-        save_itvt(args.export_weights, m.state_dict())
+        use_ckpt = args.export_format == "ckpt" or (
+            args.export_format == "auto" and args.export_weights.endswith(".ckpt")
+        )
+        if use_ckpt:
+            save_ckpt(args.export_weights, m.state_dict())
+            fmt_name = "CKPT"
+        else:
+            save_itvt(args.export_weights, m.state_dict())
+            fmt_name = "ITVT"
         print(
-            f"Exported {len(m.state_dict())} tensors for {args.model} -> {args.export_weights}"
+            f"Exported {len(m.state_dict())} tensors ({fmt_name}) for {args.model} -> {args.export_weights}"
         )
         return
 

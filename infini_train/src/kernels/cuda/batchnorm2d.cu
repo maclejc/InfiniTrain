@@ -28,6 +28,18 @@ __global__ void IncrementInt64Kernel(int64_t *ptr) {
   }
 }
 
+struct Double2 {
+  double a;
+  double b;
+};
+
+struct Double2Sum {
+  __device__ __forceinline__ Double2 operator()(const Double2 &x,
+                                                const Double2 &y) const {
+    return {x.a + y.a, x.b + y.b};
+  }
+};
+
 template <int BLOCK_SIZE, typename T>
 __global__ void BatchNorm2dTrainStatsKernel(const T *__restrict__ input,
                                             float *__restrict__ running_mean,
@@ -36,9 +48,8 @@ __global__ void BatchNorm2dTrainStatsKernel(const T *__restrict__ input,
                                             float *__restrict__ save_invstd,
                                             int64_t N, int64_t C, int64_t HW,
                                             float eps, float momentum) {
-  using BlockReduce = cub::BlockReduce<double, BLOCK_SIZE>;
+  using BlockReduce = cub::BlockReduce<Double2, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
-  __shared__ double shared_mean;
 
   const int64_t c = blockIdx.x;
   if (c >= C) {
@@ -47,38 +58,42 @@ __global__ void BatchNorm2dTrainStatsKernel(const T *__restrict__ input,
   const int64_t M = N * HW;
 
   double sum = 0.0;
-  for (int64_t idx = threadIdx.x; idx < M; idx += BLOCK_SIZE) {
-    const int64_t n = idx / HW;
-    const int64_t hw = idx % HW;
-    sum += static_cast<double>(
-        common::cuda::Cast<float>(input[(n * C + c) * HW + hw]));
+  double sum_sq = 0.0;
+  if (HW >= 32) {
+    for (int64_t n = 0; n < N; ++n) {
+      const T *__restrict__ row = input + (n * C + c) * HW;
+      for (int64_t hw = threadIdx.x; hw < HW; hw += BLOCK_SIZE) {
+        const double x =
+            static_cast<double>(common::cuda::Cast<float>(row[hw]));
+        sum += x;
+        sum_sq += x * x;
+      }
+    }
+  } else {
+    const uint32_t M_u = static_cast<uint32_t>(M);
+    const uint32_t HW_u = static_cast<uint32_t>(HW);
+    for (uint32_t idx = threadIdx.x; idx < M_u; idx += BLOCK_SIZE) {
+      const uint32_t n = idx / HW_u;
+      const uint32_t hw = idx % HW_u;
+      const double x = static_cast<double>(common::cuda::Cast<float>(
+          input[(static_cast<int64_t>(n) * C + c) * HW + hw]));
+      sum += x;
+      sum_sq += x * x;
+    }
   }
-  const double total_sum = BlockReduce(temp_storage).Sum(sum);
-  if (threadIdx.x == 0) {
-    shared_mean = total_sum / static_cast<double>(M);
-  }
-  __syncthreads();
 
-  const double mean_val = shared_mean;
-  double sq_sum = 0.0;
-  for (int64_t idx = threadIdx.x; idx < M; idx += BLOCK_SIZE) {
-    const int64_t n = idx / HW;
-    const int64_t hw = idx % HW;
-    const double d = static_cast<double>(common::cuda::Cast<float>(
-                         input[(n * C + c) * HW + hw])) -
-                     mean_val;
-    sq_sum += d * d;
-  }
-  const double total_sq_sum = BlockReduce(temp_storage).Sum(sq_sum);
-
+  const Double2 reduced =
+      BlockReduce(temp_storage).Reduce(Double2{sum, sum_sq}, Double2Sum{});
   if (threadIdx.x == 0) {
-    const double var_val = total_sq_sum / static_cast<double>(M);
+    const double mean_val = reduced.a / static_cast<double>(M);
+    const double total_sq_diff = fmax(0.0, reduced.b - reduced.a * mean_val);
+    const double var_val = total_sq_diff / static_cast<double>(M);
     const double invstd = rsqrt(var_val + static_cast<double>(eps));
     save_mean[c] = static_cast<float>(mean_val);
     save_invstd[c] = static_cast<float>(invstd);
 
     const double unbiased_var =
-        M > 1 ? total_sq_sum / static_cast<double>(M - 1) : var_val;
+        M > 1 ? total_sq_diff / static_cast<double>(M - 1) : var_val;
     const double mom = static_cast<double>(momentum);
     running_mean[c] = static_cast<float>(
         (1.0 - mom) * static_cast<double>(running_mean[c]) + mom * mean_val);
@@ -103,13 +118,21 @@ __global__ void BatchNorm2dForwardApplyKernel(
     const T *__restrict__ input, const T *__restrict__ weight,
     const T *__restrict__ bias, const float *__restrict__ save_mean,
     const float *__restrict__ save_invstd, T *__restrict__ output,
-    int64_t total_numel, int64_t C, int64_t HW) {
+    int64_t total_numel, int64_t C, int64_t HW, int hw_shift) {
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total_numel) {
     return;
   }
-  const int64_t c = (idx / HW) % C;
+  int64_t c;
+  if (hw_shift >= 0 && total_numel <= 0x7fffffffLL) {
+    c = (static_cast<uint32_t>(idx) >> hw_shift) % static_cast<uint32_t>(C);
+  } else if (total_numel <= 0x7fffffffLL) {
+    c = (static_cast<uint32_t>(idx) / static_cast<uint32_t>(HW)) %
+        static_cast<uint32_t>(C);
+  } else {
+    c = (idx / HW) % C;
+  }
   const float x = common::cuda::Cast<float>(input[idx]);
   const float gamma = common::cuda::Cast<float>(weight[c]);
   const float beta = common::cuda::Cast<float>(bias[c]);
@@ -123,9 +146,8 @@ __global__ void BatchNorm2dParamGradKernel(
     const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
     T *__restrict__ grad_weight, T *__restrict__ grad_bias, int64_t N,
     int64_t C, int64_t HW) {
-  using BlockReduce = cub::BlockReduce<double, BLOCK_SIZE>;
-  __shared__ typename BlockReduce::TempStorage temp_w;
-  __shared__ typename BlockReduce::TempStorage temp_b;
+  using BlockReduce = cub::BlockReduce<Double2, BLOCK_SIZE>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
 
   const int64_t c = blockIdx.x;
   if (c >= C) {
@@ -137,22 +159,38 @@ __global__ void BatchNorm2dParamGradKernel(
 
   double d_gamma = 0.0;
   double d_beta = 0.0;
-  for (int64_t idx = threadIdx.x; idx < M; idx += BLOCK_SIZE) {
-    const int64_t n = idx / HW;
-    const int64_t hw = idx % HW;
-    const int64_t offset = (n * C + c) * HW + hw;
-    const double dy =
-        static_cast<double>(common::cuda::Cast<float>(grad_output[offset]));
-    const double x =
-        static_cast<double>(common::cuda::Cast<float>(input[offset]));
-    d_beta += dy;
-    d_gamma += dy * (x - mean_c) * invstd_c;
+  if (HW >= 32) {
+    for (int64_t n = 0; n < N; ++n) {
+      const int64_t base = (n * C + c) * HW;
+      for (int64_t hw = threadIdx.x; hw < HW; hw += BLOCK_SIZE) {
+        const double dy = static_cast<double>(
+            common::cuda::Cast<float>(grad_output[base + hw]));
+        const double x =
+            static_cast<double>(common::cuda::Cast<float>(input[base + hw]));
+        d_beta += dy;
+        d_gamma += dy * (x - mean_c) * invstd_c;
+      }
+    }
+  } else {
+    const uint32_t M_u = static_cast<uint32_t>(M);
+    const uint32_t HW_u = static_cast<uint32_t>(HW);
+    for (uint32_t idx = threadIdx.x; idx < M_u; idx += BLOCK_SIZE) {
+      const uint32_t n = idx / HW_u;
+      const uint32_t hw = idx % HW_u;
+      const int64_t offset = (static_cast<int64_t>(n) * C + c) * HW + hw;
+      const double dy =
+          static_cast<double>(common::cuda::Cast<float>(grad_output[offset]));
+      const double x =
+          static_cast<double>(common::cuda::Cast<float>(input[offset]));
+      d_beta += dy;
+      d_gamma += dy * (x - mean_c) * invstd_c;
+    }
   }
-  const double sum_gamma = BlockReduce(temp_w).Sum(d_gamma);
-  const double sum_beta = BlockReduce(temp_b).Sum(d_beta);
+  const Double2 reduced =
+      BlockReduce(temp_storage).Reduce(Double2{d_gamma, d_beta}, Double2Sum{});
   if (threadIdx.x == 0) {
-    grad_weight[c] = common::cuda::Cast<T>(static_cast<float>(sum_gamma));
-    grad_bias[c] = common::cuda::Cast<T>(static_cast<float>(sum_beta));
+    grad_weight[c] = common::cuda::Cast<T>(static_cast<float>(reduced.a));
+    grad_bias[c] = common::cuda::Cast<T>(static_cast<float>(reduced.b));
   }
 }
 
@@ -162,13 +200,22 @@ __global__ void BatchNorm2dInputGradKernel(
     const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
     const T *__restrict__ grad_output, const T *__restrict__ grad_weight,
     const T *__restrict__ grad_bias, T *__restrict__ grad_input,
-    int64_t total_numel, int64_t M, int64_t C, int64_t HW, bool training) {
+    int64_t total_numel, int64_t M, int64_t C, int64_t HW, int hw_shift,
+    bool training) {
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total_numel) {
     return;
   }
-  const int64_t c = (idx / HW) % C;
+  int64_t c;
+  if (hw_shift >= 0 && total_numel <= 0x7fffffffLL) {
+    c = (static_cast<uint32_t>(idx) >> hw_shift) % static_cast<uint32_t>(C);
+  } else if (total_numel <= 0x7fffffffLL) {
+    c = (static_cast<uint32_t>(idx) / static_cast<uint32_t>(HW)) %
+        static_cast<uint32_t>(C);
+  } else {
+    c = (idx / HW) % C;
+  }
   const double gamma_c =
       static_cast<double>(common::cuda::Cast<float>(weight[c]));
   const double invstd_c = static_cast<double>(save_invstd[c]);
@@ -190,6 +237,17 @@ __global__ void BatchNorm2dInputGradKernel(
     grad_input[idx] =
         common::cuda::Cast<T>(static_cast<float>(dy * gamma_c * invstd_c));
   }
+}
+
+int Pow2Shift(int64_t val) {
+  if (val <= 0 || (val & (val - 1)) != 0) {
+    return -1;
+  }
+  int shift = 0;
+  while ((1LL << shift) < val) {
+    ++shift;
+  }
+  return shift;
 }
 
 }  // namespace
@@ -231,6 +289,7 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
         static_cast<int64_t *>(num_batches_tracked->DataPtr()));
   }
 
+  const int hw_shift = Pow2Shift(HW);
   constexpr int kThreads = 256;
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
@@ -261,7 +320,7 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
             static_cast<const T *>(bias->DataPtr()),
             static_cast<const float *>(save_mean->DataPtr()),
             static_cast<const float *>(save_invstd->DataPtr()),
-            static_cast<T *>(output->DataPtr()), total_numel, C, HW);
+            static_cast<T *>(output->DataPtr()), total_numel, C, HW, hw_shift);
       },
       "CUDA BatchNorm2dForward");
 
@@ -299,6 +358,7 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
               ->GetStream(device))
           ->cuda_stream();
 
+  const int hw_shift = Pow2Shift(HW);
   constexpr int kThreads = 256;
   const int elem_blocks =
       static_cast<int>((total_numel + kThreads - 1) / kThreads);
@@ -324,7 +384,7 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
             static_cast<const T *>(grad_weight->DataPtr()),
             static_cast<const T *>(grad_bias->DataPtr()),
             static_cast<T *>(grad_input->DataPtr()), total_numel, M, C, HW,
-            training);
+            hw_shift, training);
       },
       "CUDA BatchNorm2dBackward");
 

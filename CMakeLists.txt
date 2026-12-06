@@ -4,6 +4,7 @@ option(USE_CUDA "Support NVIDIA CUDA" OFF)
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
+option(USE_CUDNN "Enable optional cuDNN backend for Conv2d benchmark comparison" OFF)
 option(BUILD_TEST "Build InfiniTrain tests" OFF)
 
 project(infini_train VERSION 0.7.0 LANGUAGES CXX)
@@ -140,6 +141,22 @@ if(USE_CUDA)
     target_include_directories(infini_train_cuda_kernels PUBLIC ${NCCL_INCLUDE_DIRS})
     target_link_libraries(infini_train_cuda_kernels PUBLIC ${NCCL_LIBRARIES})
   endif()
+
+  if(USE_CUDNN)
+    find_path(CUDNN_INCLUDE_DIR cudnn.h
+      HINTS ${CUDAToolkit_INCLUDE_DIRS} ENV CUDNN_ROOT ENV CONDA_PREFIX
+      PATH_SUFFIXES include)
+    find_library(CUDNN_LIBRARY NAMES cudnn libcudnn.so
+      HINTS ${CUDAToolkit_LIBRARY_DIR} ENV CUDNN_ROOT ENV CONDA_PREFIX
+      PATH_SUFFIXES lib lib64)
+    if(NOT CUDNN_INCLUDE_DIR OR NOT CUDNN_LIBRARY)
+      message(FATAL_ERROR "USE_CUDNN=ON but cudnn.h or libcudnn was not found")
+    endif()
+    message(STATUS "Add USE_CUDNN: ${CUDNN_LIBRARY}")
+    target_compile_definitions(infini_train_cuda_kernels PRIVATE USE_CUDNN=1)
+    target_include_directories(infini_train_cuda_kernels PRIVATE ${CUDNN_INCLUDE_DIR})
+    target_link_libraries(infini_train_cuda_kernels PUBLIC ${CUDNN_LIBRARY})
+  endif()
 endif()
 
 # ------------------------------------------------------------------------------
@@ -178,6 +195,10 @@ if(USE_CUDA)
     # keep this. Otherwise it's harmless.
     target_include_directories(infini_train PUBLIC ${NCCL_INCLUDE_DIRS})
     target_link_libraries(infini_train PUBLIC ${NCCL_LIBRARIES})
+  endif()
+
+  if(USE_CUDNN)
+    target_link_libraries(infini_train PUBLIC ${CUDNN_LIBRARY})
   endif()
 endif()
 

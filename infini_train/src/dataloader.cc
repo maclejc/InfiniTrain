@@ -52,6 +52,20 @@ std::shared_ptr<Tensor> Stack(
 }
 }  // namespace
 
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+Dataset::GetBatchRange(size_t start_idx, size_t end_idx) const {
+  std::vector<std::shared_ptr<Tensor>> data_vec;
+  std::vector<std::shared_ptr<Tensor>> label_vec;
+  data_vec.reserve(end_idx - start_idx);
+  label_vec.reserve(end_idx - start_idx);
+  for (size_t idx = start_idx; idx < end_idx; ++idx) {
+    auto &&[data, label] = (*this)[idx];
+    data_vec.push_back(std::move(data));
+    label_vec.push_back(std::move(label));
+  }
+  return {Stack(std::move(data_vec)), Stack(std::move(label_vec))};
+}
+
 DataLoaderIterator::DataLoaderIterator(const Dataset &dataset,
                                        size_t batch_size, size_t batch_idx,
                                        size_t num_batches, size_t ddp_rank,
@@ -71,8 +85,6 @@ DataLoaderIterator::operator*() const {
                                   ^
                                   batch_idx
   */
-  std::vector<std::shared_ptr<Tensor>> data_vec;
-  std::vector<std::shared_ptr<Tensor>> label_vec;
   CHECK_LT(batch_idx_, num_batches_)
       << "Cannot dereference DataLoader end iterator. batch_idx=" << batch_idx_
       << ", num_batches=" << num_batches_ << ", ddp_rank=" << ddp_rank_
@@ -85,12 +97,7 @@ DataLoaderIterator::operator*() const {
       << ", batch_size=" << batch_size_ << ", ddp_rank=" << ddp_rank_
       << ", ddp_world_size=" << ddp_world_size_;
   const size_t end_idx = std::min(start_idx + batch_size_, dataset_->Size());
-  for (size_t idx = start_idx; idx < end_idx; ++idx) {
-    auto &&[data, label] = dataset_->operator[](idx);
-    data_vec.push_back(std::move(data));
-    label_vec.push_back(std::move(label));
-  }
-  return {Stack(std::move(data_vec)), Stack(std::move(label_vec))};
+  return dataset_->GetBatchRange(start_idx, end_idx);
 }
 
 DataLoaderIterator &DataLoaderIterator::operator++() {

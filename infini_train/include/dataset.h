@@ -15,5 +15,8 @@ class Dataset {
   virtual std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
   operator[](size_t idx) const = 0;
   virtual size_t Size() const = 0;
+
+  virtual std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+  GetBatchRange(size_t start_idx, size_t end_idx) const;
 };
 }  // namespace infini_train

@@ -176,24 +176,123 @@ CIFAR10Dataset::operator[](size_t idx) const {
 
 std::pair<std::shared_ptr<infini_train::Tensor>,
           std::shared_ptr<infini_train::Tensor>>
-CIFAR10Dataset::GetBatch(const std::vector<size_t> &logical_indices) const {
-  const int64_t n = static_cast<int64_t>(logical_indices.size());
+CIFAR10Dataset::BuildBatchInternal(const size_t *logical_indices,
+                                   size_t start_idx, size_t count,
+                                   bool flat_2d) const {
+  const int64_t n = static_cast<int64_t>(count);
+  constexpr int64_t kPlane = kChannels * kHeight * kWidth;
+  const std::vector<int64_t> img_dims =
+      flat_2d ? std::vector<int64_t>{n, kPlane}
+              : std::vector<int64_t>{n, kChannels, kHeight, kWidth};
+  const std::vector<int64_t> lbl_dims =
+      flat_2d ? std::vector<int64_t>{n, 1} : std::vector<int64_t>{n};
+
   auto imgs = std::make_shared<infini_train::Tensor>(
-      std::vector<int64_t>{n, kChannels, kHeight, kWidth},
-      infini_train::DataType::kFLOAT32, infini_train::Device());
+      img_dims, infini_train::DataType::kFLOAT32, infini_train::Device());
   auto labels = std::make_shared<infini_train::Tensor>(
-      std::vector<int64_t>{n}, infini_train::DataType::kINT64,
-      infini_train::Device());
+      lbl_dims, infini_train::DataType::kINT64, infini_train::Device());
+  if (count == 0) {
+    return {imgs, labels};
+  }
+
+  std::vector<uint8_t> crop_tops;
+  std::vector<uint8_t> crop_lefts;
+  std::vector<uint8_t> flips;
+  if (augment_) {
+    crop_tops.resize(count);
+    crop_lefts.resize(count);
+    flips.resize(count);
+    std::lock_guard<std::mutex> lock(rng_mutex_);
+    std::uniform_int_distribution<int> crop_dist(0, 8);
+    std::uniform_real_distribution<float> flip_dist(0.0f, 1.0f);
+    for (size_t i = 0; i < count; ++i) {
+      crop_tops[i] = static_cast<uint8_t>(crop_dist(rng_));
+      crop_lefts[i] = static_cast<uint8_t>(crop_dist(rng_));
+      flips[i] = static_cast<uint8_t>(flip_dist(rng_) < 0.5f ? 1 : 0);
+    }
+  }
 
   float *img_ptr = static_cast<float *>(imgs->DataPtr());
   int64_t *lbl_ptr = static_cast<int64_t *>(labels->DataPtr());
-  constexpr size_t kPlane = kChannels * kHeight * kWidth;
+  constexpr int kPad = 4;
+  constexpr size_t kImageBytes =
+      static_cast<size_t>(kChannels * kHeight * kWidth);
+  const float inv_std0 = 1.0f / std_[0];
+  const float inv_std1 = 1.0f / std_[1];
+  const float inv_std2 = 1.0f / std_[2];
+  const std::array<float, 3> inv_stds{inv_std0, inv_std1, inv_std2};
 
-  for (size_t i = 0; i < logical_indices.size(); ++i) {
-    auto [sample_img, sample_lbl] = (*this)[logical_indices[i]];
-    std::memcpy(img_ptr + i * kPlane, sample_img->DataPtr(),
-                kPlane * sizeof(float));
-    lbl_ptr[i] = *static_cast<const int64_t *>(sample_lbl->DataPtr());
+#pragma omp parallel for schedule(static) if (n >= 8)
+  for (int64_t i = 0; i < n; ++i) {
+    const size_t logical_idx = logical_indices != nullptr
+                                   ? logical_indices[static_cast<size_t>(i)]
+                                   : (start_idx + static_cast<size_t>(i));
+    const size_t sample_idx = order_[logical_idx];
+    lbl_ptr[i] = labels_[sample_idx];
+
+    float *dst = img_ptr + i * kPlane;
+    const uint8_t *src_base = &images_[sample_idx * kImageBytes];
+    if (!augment_) {
+      for (int c = 0; c < kChannels; ++c) {
+        const uint8_t *src_c = src_base + c * kHeight * kWidth;
+        float *dst_c = dst + c * kHeight * kWidth;
+        const float m = mean_[c];
+        const float inv_s = inv_stds[c];
+        for (int p = 0; p < kHeight * kWidth; ++p) {
+          dst_c[p] =
+              (static_cast<float>(src_c[p]) * (1.0f / 255.0f) - m) * inv_s;
+        }
+      }
+    } else {
+      const int crop_top = static_cast<int>(crop_tops[static_cast<size_t>(i)]);
+      const int crop_left =
+          static_cast<int>(crop_lefts[static_cast<size_t>(i)]);
+      const bool flip_h = (flips[static_cast<size_t>(i)] != 0);
+      for (int c = 0; c < kChannels; ++c) {
+        const uint8_t *src_c = src_base + c * kHeight * kWidth;
+        float *dst_c = dst + c * kHeight * kWidth;
+        const float m = mean_[c];
+        const float inv_s = inv_stds[c];
+        for (int oh = 0; oh < kHeight; ++oh) {
+          const int ih = oh + crop_top - kPad;
+          float *dst_row = dst_c + oh * kWidth;
+          if (ih < 0 || ih >= kHeight) {
+            const float pad_val = -m * inv_s;
+            std::fill_n(dst_row, kWidth, pad_val);
+            continue;
+          }
+          const uint8_t *src_row = src_c + ih * kWidth;
+          for (int ow = 0; ow < kWidth; ++ow) {
+            const int eff_ow = flip_h ? (kWidth - 1 - ow) : ow;
+            const int iw = eff_ow + crop_left - kPad;
+            float val = 0.0f;
+            if (iw >= 0 && iw < kWidth) {
+              val = static_cast<float>(src_row[iw]) * (1.0f / 255.0f);
+            }
+            dst_row[ow] = (val - m) * inv_s;
+          }
+        }
+      }
+    }
   }
+
   return {imgs, labels};
+}
+
+std::pair<std::shared_ptr<infini_train::Tensor>,
+          std::shared_ptr<infini_train::Tensor>>
+CIFAR10Dataset::GetBatchRange(size_t start_idx, size_t end_idx) const {
+  CHECK_LE(start_idx, end_idx);
+  CHECK_LE(end_idx, order_.size());
+  return BuildBatchInternal(nullptr, start_idx, end_idx - start_idx, true);
+}
+
+std::pair<std::shared_ptr<infini_train::Tensor>,
+          std::shared_ptr<infini_train::Tensor>>
+CIFAR10Dataset::GetBatch(const std::vector<size_t> &logical_indices) const {
+  for (size_t idx : logical_indices) {
+    CHECK_LT(idx, order_.size());
+  }
+  return BuildBatchInternal(logical_indices.data(), 0, logical_indices.size(),
+                            false);
 }

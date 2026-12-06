@@ -1,8 +1,11 @@
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -21,6 +24,10 @@
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
+
+namespace infini_train::nn {
+class Module;
+}  // namespace infini_train::nn
 
 using namespace infini_train;
 

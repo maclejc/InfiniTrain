@@ -41,10 +41,18 @@ class CIFAR10Dataset : public infini_train::Dataset {
   // Helpers for fast whole-batch construction (deterministic or multi-epoch)
   std::pair<std::shared_ptr<infini_train::Tensor>,
             std::shared_ptr<infini_train::Tensor>>
+  GetBatchRange(size_t start_idx, size_t end_idx) const override;
+
+  std::pair<std::shared_ptr<infini_train::Tensor>,
+            std::shared_ptr<infini_train::Tensor>>
   GetBatch(const std::vector<size_t> &logical_indices) const;
 
  private:
   void LoadBinFile(const std::string &path, size_t offset_samples);
+  std::pair<std::shared_ptr<infini_train::Tensor>,
+            std::shared_ptr<infini_train::Tensor>>
+  BuildBatchInternal(const size_t *logical_indices, size_t start_idx,
+                     size_t count, bool flat_2d) const;
 
   bool train_ = true;
   bool augment_ = false;
