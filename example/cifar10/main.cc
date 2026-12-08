@@ -27,6 +27,7 @@
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/grad_scaler.h"
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/conv.h"
@@ -58,7 +59,7 @@ DEFINE_string(config_path, "example/cifar10/model_config.json",
               "Shared JSON model config path");
 DEFINE_string(data_dir, "data/cifar10", "Path to CIFAR-10 dataset directory");
 DEFINE_string(device, "cuda", "Device type: cpu | cuda");
-DEFINE_string(dtype, "float32", "Compute dtype: float32 | bfloat16");
+DEFINE_string(dtype, "float32", "Compute dtype: float32 | bfloat16 | float16");
 DEFINE_int64(batch_size, 128, "Per-rank mini-batch size");
 DEFINE_int64(epochs, 20, "Total training epochs");
 DEFINE_double(lr, 0.1, "Initial SGD learning rate");
@@ -72,10 +73,12 @@ DEFINE_int64(max_steps, -1,
              "Optional max total optimizer steps (-1 unlimited)");
 DEFINE_int64(log_interval, 50, "Step interval for training logs");
 DEFINE_bool(eval_only, false, "Evaluate test set only");
-DEFINE_string(save, "",
-              "Directory to save checkpoints (or .ckpt / .bin weights)");
+DEFINE_string(
+    save, "",
+    "Directory to save checkpoints (or .safetensors / .ckpt / .bin weights)");
 DEFINE_string(load, "",
-              "Directory or .ckpt / .bin weights file to load or resume from");
+              "Directory or .safetensors / .ckpt / .bin weights file to load "
+              "or resume from");
 DEFINE_int64(save_epoch, -1, "Optional mid-run checkpoint save after epoch K");
 DEFINE_int32(nthread_per_process, 1, "Number of local GPU DDP worker threads");
 DEFINE_bool(verify_shards, false,
@@ -227,9 +230,10 @@ int RunAlignMode(const Device &device) {
       const int64_t k = std::stoll(m.at("k"));
       const int64_t s = std::stoll(m.at("s"));
       const int64_t p = std::stoll(m.at("p"));
+      const int64_t d = m.count("d") ? std::stoll(m.at("d")) : 1;
       const int64_t groups = std::stoll(m.at("groups"));
       const bool bias = (std::stoi(m.at("bias")) != 0);
-      auto conv = std::make_shared<nn::Conv2d>(in_ch, out_ch, k, s, p, 1,
+      auto conv = std::make_shared<nn::Conv2d>(in_ch, out_ch, k, s, p, d,
                                                groups, bias, device);
       conv->mutable_parameter("weight")->get()->CopyFrom(
           inputs.at("weight")->To(device));
@@ -312,9 +316,20 @@ int RunAlignMode(const Device &device) {
     const bool training = (std::stoi(m.at("training")) != 0);
     const bool do_step =
         m.count("do_step") ? (std::stoi(m.at("do_step")) != 0) : false;
+    const DataType amp_dtype = m.count("amp_dtype")
+                                   ? ParseDtype(m.at("amp_dtype"))
+                                   : DataType::kFLOAT32;
+    const float grad_scale =
+        m.count("grad_scale") ? std::stof(m.at("grad_scale")) : 1.0f;
+    const bool use_scaler = (grad_scale > 1.0f);
+    GradScaler scaler(grad_scale, 2.0f, 0.5f, 2000, use_scaler);
+
     auto model =
         vision::BuildVisionModel(model_name, FLAGS_config_path, device, 42);
-    if (fs::exists(dir / "weights.ckpt")) {
+    if (fs::exists(dir / "weights.safetensors")) {
+      vision::LoadSafetensors((dir / "weights.safetensors").string(), *model,
+                              true);
+    } else if (fs::exists(dir / "weights.ckpt")) {
       model->LoadStateDict(
           Checkpoint::LoadStateDictFile((dir / "weights.ckpt").string()));
     } else {
@@ -327,17 +342,23 @@ int RunAlignMode(const Device &device) {
     nn::CrossEntropyLoss criterion;
     criterion.To(device);
 
-    auto logits = model->Forward({x})[0];
-    auto loss = criterion.Forward({logits, target})[0];
-    outputs["logits"] = logits;
+    std::shared_ptr<Tensor> logits;
+    std::shared_ptr<Tensor> loss;
+    if (amp_dtype != DataType::kFLOAT32) {
+      AutocastGuard guard(device.type(), amp_dtype);
+      logits = model->Forward({x})[0];
+      loss = criterion.Forward({logits, target})[0];
+    } else {
+      logits = model->Forward({x})[0];
+      loss = criterion.Forward({logits, target})[0];
+    }
+    outputs["logits"] =
+        (logits->Dtype() == DataType::kFLOAT32)
+            ? logits
+            : std::make_shared<Tensor>(logits->To(DataType::kFLOAT32));
     outputs["loss"] = ScalarTensor(ScalarLoss(loss), Device());
 
-    loss->Backward();
-    for (const auto &[pname, p] : model->NamedParameters()) {
-      if (p->grad()) {
-        outputs["grad." + pname] = p->grad();
-      }
-    }
+    scaler.Scale(loss)->Backward();
 
     if (do_step) {
       const float lr = std::stof(m.at("lr"));
@@ -345,9 +366,33 @@ int RunAlignMode(const Device &device) {
       const float wd = std::stof(m.at("weight_decay"));
       optimizers::SGD opt(model->NamedParameters(), lr, momentum, 0.0f, wd,
                           false);
-      opt.Step();
+      if (use_scaler) {
+        scaler.Unscale(opt);
+      }
+      for (const auto &[pname, p] : model->NamedParameters()) {
+        if (p->grad()) {
+          outputs["grad." + pname] = p->grad();
+        }
+      }
+      if (use_scaler) {
+        scaler.Step(opt);
+        scaler.Update();
+      } else {
+        opt.Step();
+      }
       for (const auto &[pname, p] : model->NamedParameters()) {
         outputs["updated." + pname] = p;
+      }
+    } else {
+      if (use_scaler) {
+        optimizers::SGD dummy_opt(model->NamedParameters(), 0.1f, 0.0f, 0.0f,
+                                  0.0f, false);
+        scaler.Unscale(dummy_opt);
+      }
+      for (const auto &[pname, p] : model->NamedParameters()) {
+        if (p->grad()) {
+          outputs["grad." + pname] = p->grad();
+        }
       }
     }
     for (const auto &[bname, b] : model->NamedBuffers()) {
@@ -662,6 +707,8 @@ void TrainWorker(const parallel::Rank &rank) {
     vision::LoadNamedTensorsBin(FLAGS_load, *model, true);
   } else if (!FLAGS_load.empty() && FLAGS_load.ends_with(".ckpt")) {
     model->LoadStateDict(Checkpoint::LoadStateDictFile(FLAGS_load));
+  } else if (!FLAGS_load.empty() && FLAGS_load.ends_with(".safetensors")) {
+    vision::LoadSafetensors(FLAGS_load, *model, true);
   }
 
   if (ddp_world_size > 1) {
@@ -676,14 +723,22 @@ void TrainWorker(const parallel::Rank &rank) {
       static_cast<float>(FLAGS_weight_decay), FLAGS_nesterov);
   auto scheduler = LRScheduler::Create<lr_schedulers::CosineAnnealingLR>(
       optimizer, FLAGS_epochs, 0.0f);
+  GradScaler scaler(
+      65536.0f, 2.0f, 0.5f, 2000,
+      dtype == DataType::kFLOAT16 && device_type == Device::DeviceType::kCUDA);
 
   int64_t start_epoch = 0;
   int64_t global_step = 0;
   if (!FLAGS_load.empty() && !FLAGS_load.ends_with(".bin") &&
-      !FLAGS_load.ends_with(".ckpt")) {
+      !FLAGS_load.ends_with(".ckpt") && !FLAGS_load.ends_with(".safetensors")) {
     TrainerState state;
     Checkpoint::Load(FLAGS_load, *model, optimizer.get(), state,
                      scheduler.get());
+    const auto scaler_ckpt =
+        std::filesystem::path(FLAGS_load) / "grad_scaler.ckpt";
+    if (scaler.is_enabled() && std::filesystem::exists(scaler_ckpt)) {
+      scaler.LoadStateDict(Checkpoint::LoadStateDictFile(scaler_ckpt));
+    }
     LoadExtraState(FLAGS_load, start_epoch, global_step, *train_dataset,
                    ddp_rank);
     if (rank.IsMainRank()) {
@@ -715,10 +770,16 @@ void TrainWorker(const parallel::Rank &rank) {
                       CIFAR10Dataset::kWidth})
               ->To(device));
       auto y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
-      infini_train::AutocastGuard autocast_guard(device.type(), dtype);
-      auto logits = (*model)({x})[0];
-      auto loss = criterion.Forward({logits, y})[0];
-      autocast_guard.Disable();
+      std::shared_ptr<Tensor> logits;
+      std::shared_ptr<Tensor> loss;
+      if (dtype != DataType::kFLOAT32) {
+        infini_train::AutocastGuard autocast_guard(device.type(), dtype);
+        logits = (*model)({x})[0];
+        loss = criterion.Forward({logits, y})[0];
+      } else {
+        logits = (*model)({x})[0];
+        loss = criterion.Forward({logits, y})[0];
+      }
       loss_sum += static_cast<double>(ScalarLoss(loss)) * b;
       correct_sum += CountCorrect(logits, y);
       total_samples += b;
@@ -803,13 +864,19 @@ void TrainWorker(const parallel::Rank &rank) {
         y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
       }
       optimizer->ZeroGrad();
-      infini_train::AutocastGuard autocast_guard(device.type(), dtype);
-      auto logits = (*model)({x})[0];
-      auto loss = criterion.Forward({logits, y})[0];
-      autocast_guard.Disable();
-      loss->Backward();
+      std::shared_ptr<Tensor> loss;
+      if (dtype != DataType::kFLOAT32) {
+        infini_train::AutocastGuard autocast_guard(device.type(), dtype);
+        auto logits = (*model)({x})[0];
+        loss = criterion.Forward({logits, y})[0];
+      } else {
+        auto logits = (*model)({x})[0];
+        loss = criterion.Forward({logits, y})[0];
+      }
+      scaler.Scale(loss)->Backward();
       parallel::FinalizeModelGrads({model});
-      optimizer->Step();
+      scaler.Step(*optimizer);
+      scaler.Update();
     }
     impl->SynchronizeDevice(device);
     const auto t_end = std::chrono::high_resolution_clock::now();
@@ -862,13 +929,19 @@ void TrainWorker(const parallel::Rank &rank) {
       auto y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
 
       optimizer->ZeroGrad();
-      infini_train::AutocastGuard autocast_guard(device.type(), dtype);
-      auto logits = (*model)({x})[0];
-      auto loss = criterion.Forward({logits, y})[0];
-      autocast_guard.Disable();
-      loss->Backward();
+      std::shared_ptr<Tensor> loss;
+      if (dtype != DataType::kFLOAT32) {
+        infini_train::AutocastGuard autocast_guard(device.type(), dtype);
+        auto logits = (*model)({x})[0];
+        loss = criterion.Forward({logits, y})[0];
+      } else {
+        auto logits = (*model)({x})[0];
+        loss = criterion.Forward({logits, y})[0];
+      }
+      scaler.Scale(loss)->Backward();
       parallel::FinalizeModelGrads({model});
-      optimizer->Step();
+      scaler.Step(*optimizer);
+      scaler.Update();
 
       float lossf = ScalarLoss(loss);
       if (ddp_world_size > 1 && ddp_pg != nullptr) {
@@ -936,6 +1009,10 @@ void TrainWorker(const parallel::Rank &rank) {
         if (rank.IsMainRank()) {
           Checkpoint::SaveStateDictFile(FLAGS_save, model->StateDict());
         }
+      } else if (FLAGS_save.ends_with(".safetensors")) {
+        if (rank.IsMainRank()) {
+          vision::SaveSafetensors(FLAGS_save, model->StateDict());
+        }
       } else {
         const auto ckpt_dir = std::filesystem::path(FLAGS_save) /
                               std::format("epoch_{:02d}", epoch + 1);
@@ -945,6 +1022,10 @@ void TrainWorker(const parallel::Rank &rank) {
                         .ddp_size = ddp_world_size};
         Checkpoint::Save(ckpt_dir, *model, optimizer.get(), st,
                          scheduler.get());
+        if (scaler.is_enabled() && rank.IsMainRank()) {
+          Checkpoint::SaveStateDictFile(ckpt_dir / "grad_scaler.ckpt",
+                                        scaler.StateDict());
+        }
         SaveExtraState(ckpt_dir, epoch + 1, global_step, *train_dataset,
                        ddp_rank);
       }
@@ -964,6 +1045,10 @@ void TrainWorker(const parallel::Rank &rank) {
       if (rank.IsMainRank()) {
         Checkpoint::SaveStateDictFile(FLAGS_save, model->StateDict());
       }
+    } else if (FLAGS_save.ends_with(".safetensors")) {
+      if (rank.IsMainRank()) {
+        vision::SaveSafetensors(FLAGS_save, model->StateDict());
+      }
     } else {
       TrainerState st{.global_step = global_step,
                       .consumed_train_samples =
@@ -971,6 +1056,11 @@ void TrainWorker(const parallel::Rank &rank) {
                       .ddp_size = ddp_world_size};
       Checkpoint::Save(FLAGS_save, *model, optimizer.get(), st,
                        scheduler.get());
+      if (scaler.is_enabled() && rank.IsMainRank()) {
+        Checkpoint::SaveStateDictFile(
+            std::filesystem::path(FLAGS_save) / "grad_scaler.ckpt",
+            scaler.StateDict());
+      }
       SaveExtraState(FLAGS_save, FLAGS_epochs, global_step, *train_dataset,
                      ddp_rank);
     }

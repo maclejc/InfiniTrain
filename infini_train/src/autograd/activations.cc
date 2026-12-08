@@ -81,9 +81,12 @@ std::vector<std::shared_ptr<Tensor>> ReLU::Forward(
 }
 
 void ReLU::SetupContext(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
-    const std::vector<std::shared_ptr<Tensor>> &) {
-  ctx_.SaveForBackward({EnsureContiguous(input_tensors[0])});
+    const std::vector<std::shared_ptr<Tensor>> &,
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  CHECK_EQ(output_tensors.size(), 1);
+  // Save output y = max(0, x) instead of input x: (y > 0) <=> (x > 0), and y
+  // shares storage with the next layer's saved input, freeing pre-ReLU memory.
+  ctx_.SaveForBackward({EnsureContiguous(output_tensors[0])});
 }
 
 std::vector<std::shared_ptr<Tensor>> ReLU::Backward(
@@ -91,14 +94,14 @@ std::vector<std::shared_ptr<Tensor>> ReLU::Backward(
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &input = saved_tensors[0];
+  const auto &output = saved_tensors[0];
   auto grad_output = EnsureContiguous(grad_outputs[0]);
-  if (grad_output->Dtype() != input->Dtype()) {
-    grad_output = std::make_shared<Tensor>(grad_output->To(input->Dtype()));
+  if (grad_output->Dtype() != output->Dtype()) {
+    grad_output = std::make_shared<Tensor>(grad_output->To(output->Dtype()));
   }
-  auto device = input->GetDevice().type();
+  auto device = output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "ReLUBackward"}, input, grad_output)};
+      {device, "ReLUBackward"}, output, grad_output)};
 }
 
 std::vector<std::shared_ptr<Tensor>> ReLU6::Forward(
@@ -111,9 +114,12 @@ std::vector<std::shared_ptr<Tensor>> ReLU6::Forward(
 }
 
 void ReLU6::SetupContext(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
-    const std::vector<std::shared_ptr<Tensor>> &) {
-  ctx_.SaveForBackward({EnsureContiguous(input_tensors[0])});
+    const std::vector<std::shared_ptr<Tensor>> &,
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  CHECK_EQ(output_tensors.size(), 1);
+  // Save output y = clamp(x, 0, 6) instead of input x: (0 < y < 6) <=> (0 < x <
+  // 6).
+  ctx_.SaveForBackward({EnsureContiguous(output_tensors[0])});
 }
 
 std::vector<std::shared_ptr<Tensor>> ReLU6::Backward(
@@ -121,13 +127,13 @@ std::vector<std::shared_ptr<Tensor>> ReLU6::Backward(
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &input = saved_tensors[0];
+  const auto &output = saved_tensors[0];
   auto grad_output = EnsureContiguous(grad_outputs[0]);
-  if (grad_output->Dtype() != input->Dtype()) {
-    grad_output = std::make_shared<Tensor>(grad_output->To(input->Dtype()));
+  if (grad_output->Dtype() != output->Dtype()) {
+    grad_output = std::make_shared<Tensor>(grad_output->To(output->Dtype()));
   }
-  auto device = input->GetDevice().type();
+  auto device = output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "ReLU6Backward"}, input, grad_output)};
+      {device, "ReLU6Backward"}, output, grad_output)};
 }
 }  // namespace infini_train::autograd

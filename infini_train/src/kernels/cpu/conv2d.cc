@@ -22,7 +22,8 @@ using RowMajorMatrix =
 
 void Im2ColCpu(const float *data_im, int64_t C, int64_t H, int64_t W,
                int64_t kH, int64_t kW, int64_t pH, int64_t pW, int64_t sH,
-               int64_t sW, int64_t out_H, int64_t out_W, float *data_col) {
+               int64_t sW, int64_t dH, int64_t dW, int64_t out_H, int64_t out_W,
+               float *data_col) {
   const int64_t channels_col = C * kH * kW;
   const int64_t out_HW = out_H * out_W;
   for (int64_t c = 0; c < channels_col; ++c) {
@@ -32,12 +33,12 @@ void Im2ColCpu(const float *data_im, int64_t C, int64_t H, int64_t W,
     const float *im_c = data_im + c_im * H * W;
     float *col_c = data_col + c * out_HW;
     for (int64_t oh = 0; oh < out_H; ++oh) {
-      const int64_t ih = oh * sH - pH + h_offset;
+      const int64_t ih = oh * sH - pH + h_offset * dH;
       if (ih < 0 || ih >= H) {
         std::memset(col_c + oh * out_W, 0, sizeof(float) * out_W);
       } else {
         for (int64_t ow = 0; ow < out_W; ++ow) {
-          const int64_t iw = ow * sW - pW + w_offset;
+          const int64_t iw = ow * sW - pW + w_offset * dW;
           col_c[oh * out_W + ow] =
               (iw >= 0 && iw < W) ? im_c[ih * W + iw] : 0.0f;
         }
@@ -48,7 +49,8 @@ void Im2ColCpu(const float *data_im, int64_t C, int64_t H, int64_t W,
 
 void Col2ImCpu(const float *data_col, int64_t C, int64_t H, int64_t W,
                int64_t kH, int64_t kW, int64_t pH, int64_t pW, int64_t sH,
-               int64_t sW, int64_t out_H, int64_t out_W, float *data_im) {
+               int64_t sW, int64_t dH, int64_t dW, int64_t out_H, int64_t out_W,
+               float *data_im) {
   std::memset(data_im, 0, sizeof(float) * C * H * W);
   const int64_t channels_col = C * kH * kW;
   const int64_t out_HW = out_H * out_W;
@@ -59,12 +61,12 @@ void Col2ImCpu(const float *data_col, int64_t C, int64_t H, int64_t W,
     float *im_c = data_im + c_im * H * W;
     const float *col_c = data_col + c * out_HW;
     for (int64_t oh = 0; oh < out_H; ++oh) {
-      const int64_t ih = oh * sH - pH + h_offset;
+      const int64_t ih = oh * sH - pH + h_offset * dH;
       if (ih < 0 || ih >= H) {
         continue;
       }
       for (int64_t ow = 0; ow < out_W; ++ow) {
-        const int64_t iw = ow * sW - pW + w_offset;
+        const int64_t iw = ow * sW - pW + w_offset * dW;
         if (iw >= 0 && iw < W) {
           im_c[ih * W + iw] += col_c[oh * out_W + ow];
         }
@@ -90,8 +92,8 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const auto &w_dims = weight->Dims();
   CHECK_EQ(in_dims.size(), 4) << "Conv2d expects 4D NCHW input";
   CHECK_EQ(w_dims.size(), 4) << "Conv2d expects 4D weight";
-  CHECK_EQ(dilation[0], 1);
-  CHECK_EQ(dilation[1], 1);
+  CHECK_GT(dilation[0], 0);
+  CHECK_GT(dilation[1], 0);
 
   const int64_t N = in_dims[0];
   const int64_t C_in = in_dims[1];
@@ -111,8 +113,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const int64_t sW = stride[1];
   const int64_t pH = padding[0];
   const int64_t pW = padding[1];
-  const int64_t out_H = (H + 2 * pH - kH) / sH + 1;
-  const int64_t out_W = (W + 2 * pW - kW) / sW + 1;
+  const int64_t dH = dilation[0];
+  const int64_t dW = dilation[1];
+  const int64_t eff_kH = dH * (kH - 1) + 1;
+  const int64_t eff_kW = dW * (kW - 1) + 1;
+  const int64_t out_H = (H + 2 * pH - eff_kH) / sH + 1;
+  const int64_t out_W = (W + 2 * pW - eff_kW) / sW + 1;
   CHECK_GT(out_H, 0);
   CHECK_GT(out_W, 0);
 
@@ -130,25 +136,27 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const int64_t C_out_g = C_out / groups;
   const int64_t K = C_in_g * kH * kW;
 
-  if (groups == C_in && C_out == C_in) {
-    // Specialized depthwise convolution path without im2col.
+  if (groups == C_in) {
+    // Specialized depthwise convolution path (supports channel multiplier >= 1)
+    const int64_t mult = C_out / C_in;
 #pragma omp parallel for collapse(2) if (N * C_out >= 16)
     for (int64_t n = 0; n < N; ++n) {
-      for (int64_t c = 0; c < C_out; ++c) {
-        const float *x_nc = x_ptr + (n * C_in + c) * HW;
-        const float *w_c = w_ptr + c * kH * kW;
-        float *y_nc = y_ptr + (n * C_out + c) * out_HW;
-        const float b_val = b_ptr ? b_ptr[c] : 0.0f;
+      for (int64_t oc = 0; oc < C_out; ++oc) {
+        const int64_t ic = oc / mult;
+        const float *x_nc = x_ptr + (n * C_in + ic) * HW;
+        const float *w_c = w_ptr + oc * kH * kW;
+        float *y_nc = y_ptr + (n * C_out + oc) * out_HW;
+        const float b_val = b_ptr ? b_ptr[oc] : 0.0f;
         for (int64_t oh = 0; oh < out_H; ++oh) {
           for (int64_t ow = 0; ow < out_W; ++ow) {
             float acc = b_val;
             for (int64_t kh = 0; kh < kH; ++kh) {
-              const int64_t ih = oh * sH - pH + kh;
+              const int64_t ih = oh * sH - pH + kh * dH;
               if (ih < 0 || ih >= H) {
                 continue;
               }
               for (int64_t kw = 0; kw < kW; ++kw) {
-                const int64_t iw = ow * sW - pW + kw;
+                const int64_t iw = ow * sW - pW + kw * dW;
                 if (iw >= 0 && iw < W) {
                   acc += x_nc[ih * W + iw] * w_c[kh * kW + kw];
                 }
@@ -186,7 +194,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
     for (int64_t n = 0; n < N; ++n) {
       const float *x_n = x_ptr + n * C_in * HW;
       float *y_n = y_ptr + n * C_out * out_HW;
-      Im2ColCpu(x_n, C_in, H, W, kH, kW, pH, pW, sH, sW, out_H, out_W,
+      Im2ColCpu(x_n, C_in, H, W, kH, kW, pH, pW, sH, sW, dH, dW, out_H, out_W,
                 col_buf.data());
       for (int64_t g = 0; g < groups; ++g) {
         Eigen::Map<const RowMajorMatrix> w_g(w_ptr + g * C_out_g * K, C_out_g,
@@ -216,8 +224,8 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
                std::array<int64_t, 2> dilation, int64_t groups, bool has_bias) {
   CHECK_EQ(static_cast<int>(input->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
-  CHECK_EQ(dilation[0], 1);
-  CHECK_EQ(dilation[1], 1);
+  CHECK_GT(dilation[0], 0);
+  CHECK_GT(dilation[1], 0);
 
   const auto &in_dims = input->Dims();
   const auto &w_dims = weight->Dims();
@@ -236,6 +244,8 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
   const int64_t sW = stride[1];
   const int64_t pH = padding[0];
   const int64_t pW = padding[1];
+  const int64_t dH = dilation[0];
+  const int64_t dW = dilation[1];
 
   const int64_t HW = H * W;
   const int64_t out_HW = out_H * out_W;
@@ -271,26 +281,30 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
     }
   }
 
-  if (groups == C_in && C_out == C_in) {
+  if (groups == C_in) {
+    const int64_t mult = C_out / C_in;
     grad_input->Fill(0.0f);
 #pragma omp parallel for collapse(2) if (N * C_in >= 16)
     for (int64_t n = 0; n < N; ++n) {
-      for (int64_t c = 0; c < C_in; ++c) {
-        const float *dy_nc = dy_ptr + (n * C_out + c) * out_HW;
-        const float *w_c = w_ptr + c * kH * kW;
-        float *dx_nc = dx_ptr + (n * C_in + c) * HW;
-        for (int64_t oh = 0; oh < out_H; ++oh) {
-          for (int64_t ow = 0; ow < out_W; ++ow) {
-            const float dy_val = dy_nc[oh * out_W + ow];
-            for (int64_t kh = 0; kh < kH; ++kh) {
-              const int64_t ih = oh * sH - pH + kh;
-              if (ih < 0 || ih >= H) {
-                continue;
-              }
-              for (int64_t kw = 0; kw < kW; ++kw) {
-                const int64_t iw = ow * sW - pW + kw;
-                if (iw >= 0 && iw < W) {
-                  dx_nc[ih * W + iw] += dy_val * w_c[kh * kW + kw];
+      for (int64_t ic = 0; ic < C_in; ++ic) {
+        float *dx_nc = dx_ptr + (n * C_in + ic) * HW;
+        for (int64_t m = 0; m < mult; ++m) {
+          const int64_t oc = ic * mult + m;
+          const float *dy_nc = dy_ptr + (n * C_out + oc) * out_HW;
+          const float *w_c = w_ptr + oc * kH * kW;
+          for (int64_t oh = 0; oh < out_H; ++oh) {
+            for (int64_t ow = 0; ow < out_W; ++ow) {
+              const float dy_val = dy_nc[oh * out_W + ow];
+              for (int64_t kh = 0; kh < kH; ++kh) {
+                const int64_t ih = oh * sH - pH + kh * dH;
+                if (ih < 0 || ih >= H) {
+                  continue;
+                }
+                for (int64_t kw = 0; kw < kW; ++kw) {
+                  const int64_t iw = ow * sW - pW + kw * dW;
+                  if (iw >= 0 && iw < W) {
+                    dx_nc[ih * W + iw] += dy_val * w_c[kh * kW + kw];
+                  }
                 }
               }
             }
@@ -300,21 +314,22 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
     }
 
 #pragma omp parallel for if (C_out >= 16)
-    for (int64_t c = 0; c < C_out; ++c) {
-      float *dw_c = dw_ptr + c * kH * kW;
+    for (int64_t oc = 0; oc < C_out; ++oc) {
+      const int64_t ic = oc / mult;
+      float *dw_c = dw_ptr + oc * kH * kW;
       for (int64_t kh = 0; kh < kH; ++kh) {
         for (int64_t kw = 0; kw < kW; ++kw) {
           double acc = 0.0;
           for (int64_t n = 0; n < N; ++n) {
-            const float *x_nc = x_ptr + (n * C_in + c) * HW;
-            const float *dy_nc = dy_ptr + (n * C_out + c) * out_HW;
+            const float *x_nc = x_ptr + (n * C_in + ic) * HW;
+            const float *dy_nc = dy_ptr + (n * C_out + oc) * out_HW;
             for (int64_t oh = 0; oh < out_H; ++oh) {
-              const int64_t ih = oh * sH - pH + kh;
+              const int64_t ih = oh * sH - pH + kh * dH;
               if (ih < 0 || ih >= H) {
                 continue;
               }
               for (int64_t ow = 0; ow < out_W; ++ow) {
-                const int64_t iw = ow * sW - pW + kw;
+                const int64_t iw = ow * sW - pW + kw * dW;
                 if (iw >= 0 && iw < W) {
                   acc += static_cast<double>(dy_nc[oh * out_W + ow]) *
                          static_cast<double>(x_nc[ih * W + iw]);
@@ -356,7 +371,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
     const float *dy_n = dy_ptr + n * C_out * out_HW;
     float *dx_n = dx_ptr + n * C_in * HW;
 
-    Im2ColCpu(x_n, C_in, H, W, kH, kW, pH, pW, sH, sW, out_H, out_W,
+    Im2ColCpu(x_n, C_in, H, W, kH, kW, pH, pW, sH, sW, dH, dW, out_H, out_W,
               col_buf.data());
     for (int64_t g = 0; g < groups; ++g) {
       Eigen::Map<const RowMajorMatrix> w_g(w_ptr + g * C_out_g * K, C_out_g, K);
@@ -371,8 +386,8 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
       dw_g.noalias() += dy_g * col_g.transpose();
       dcol_g.noalias() = w_g.transpose() * dy_g;
     }
-    Col2ImCpu(dcol_buf.data(), C_in, H, W, kH, kW, pH, pW, sH, sW, out_H, out_W,
-              dx_n);
+    Col2ImCpu(dcol_buf.data(), C_in, H, W, kH, kW, pH, pW, sH, sW, dH, dW,
+              out_H, out_W, dx_n);
   }
   return {grad_input, grad_weight, grad_bias};
 }

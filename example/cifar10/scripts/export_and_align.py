@@ -233,6 +233,39 @@ def save_ckpt(path: str, tensors: Dict[str, torch.Tensor]) -> None:
             f.write(raw)
 
 
+def save_safetensors(path: str, tensors: Dict[str, torch.Tensor]) -> None:
+    """Export state_dict in standard HuggingFace .safetensors binary format."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    header_obj: Dict[str, object] = {"__metadata__": {"format": "pt"}}
+    payloads: List[bytes] = []
+    offset = 0
+    for name in sorted(tensors.keys()):
+        t_cpu = tensors[name].detach().cpu().contiguous()
+        if t_cpu.dtype == torch.int64:
+            st_dtype = "I64"
+            arr = t_cpu.numpy().astype(np.int64, copy=False)
+        else:
+            st_dtype = "F32"
+            arr = t_cpu.numpy().astype(np.float32, copy=False)
+        raw = arr.tobytes()
+        header_obj[name] = {
+            "dtype": st_dtype,
+            "shape": [int(d) for d in arr.shape],
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        payloads.append(raw)
+        offset += len(raw)
+    header_bytes = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(header_bytes) % 8)) % 8
+    if pad:
+        header_bytes += b" " * pad
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(header_bytes)))
+        f.write(header_bytes)
+        for raw in payloads:
+            f.write(raw)
+
+
 def read_itvt(path: str) -> Dict[str, np.ndarray]:
     with open(path, "rb") as f:
         magic = f.read(4)
@@ -296,21 +329,24 @@ def align_operators(
 
     # 1. Conv2d cases across bs in [1, 8, 128] & res in [32, 64]
     conv_specs = [
-        ("conv2d_3x3_s1_p1", 8, 16, 3, 1, 1, 1, 1),
-        ("conv2d_3x3_s2_p1", 16, 32, 3, 2, 1, 1, 0),
-        ("conv2d_1x1_pw", 16, 32, 1, 1, 0, 1, 1),
-        ("conv2d_groups2", 8, 16, 3, 1, 1, 2, 0),
-        ("conv2d_depthwise", 16, 16, 3, 1, 1, 16, 0),
+        ("conv2d_3x3_s1_p1", 8, 16, 3, 1, 1, 1, 1, 1),
+        ("conv2d_3x3_winograd", 16, 32, 3, 1, 1, 1, 1, 1),
+        ("conv2d_3x3_s2_p1", 16, 32, 3, 2, 1, 1, 1, 0),
+        ("conv2d_1x1_pw", 16, 32, 1, 1, 0, 1, 1, 1),
+        ("conv2d_groups2", 8, 16, 3, 1, 1, 1, 2, 0),
+        ("conv2d_depthwise", 16, 16, 3, 1, 1, 1, 16, 0),
+        ("conv2d_depthwise_mult2", 8, 16, 3, 1, 1, 1, 8, 1),
+        ("conv2d_dilated2", 8, 16, 3, 1, 2, 2, 1, 1),
     ]
     shapes = [(1, 32), (8, 32), (128, 32), (8, 64), (128, 64)]
 
-    for cname, cin, cout, k, s, p, g, bias in conv_specs:
+    for cname, cin, cout, k, s, p, d, g, bias in conv_specs:
         for bs, hw in shapes:
             if device == "cpu" and bs == 128 and hw == 64:
                 continue
             case_dir = os.path.join(tmp_root, f"{device}_{cname}_b{bs}_r{hw}")
             os.makedirs(case_dir, exist_ok=True)
-            conv = nn.Conv2d(cin, cout, k, s, p, 1, g, bias=bool(bias)).to(device)
+            conv = nn.Conv2d(cin, cout, k, s, p, d, g, bias=bool(bias)).to(device)
             x = torch.randn(bs, cin, hw, hw, device=device, requires_grad=True)
             y = conv(x)
             gy = torch.randn_like(y)
@@ -330,6 +366,7 @@ def align_operators(
                     "k": k,
                     "s": s,
                     "p": p,
+                    "d": d,
                     "groups": g,
                     "bias": bias,
                 },
@@ -802,6 +839,123 @@ def align_models(
             }
         )
 
+        # Native .safetensors full-model import + train SGD step verification
+        # (+ CUDA BF16 & FP16+GradScaler mixed-precision Tensor Core alignment):
+        st_modes = [("float32", torch.float32, 1.0)]
+        if device == "cuda":
+            st_modes.extend(
+                [
+                    ("bfloat16", torch.bfloat16, 1.0),
+                    ("float16", torch.float16, 1024.0),
+                ]
+            )
+        for amp_name, pt_amp_dtype, gscale in st_modes:
+            torch.manual_seed(2028)
+            m_st = build_model(model_name, config_path).to(device)
+            x_st = torch.randn(16, 3, 32, 32, device=device)
+            t_st = torch.randint(0, 10, (16,), device=device, dtype=torch.int64)
+            with torch.no_grad():
+                bshift = 2.0 if model_name == "resnet18" else 1.5
+                for mod in m_st.modules():
+                    if isinstance(mod, nn.BatchNorm2d):
+                        mod.bias.fill_(bshift)
+                        mod.weight.fill_(0.1)
+            m_st.train(True)
+            st_dir = os.path.join(
+                tmp_root, f"{device}_{model_name}_safetensors_{amp_name}"
+            )
+            os.makedirs(st_dir, exist_ok=True)
+            save_safetensors(
+                os.path.join(st_dir, "weights.safetensors"), m_st.state_dict()
+            )
+            save_itvt(os.path.join(st_dir, "input.bin"), {"x": x_st, "target": t_st})
+            write_manifest(
+                os.path.join(st_dir, "manifest.txt"),
+                {
+                    "mode": "model_step",
+                    "model": model_name,
+                    "training": 1,
+                    "do_step": 1,
+                    "lr": 0.1,
+                    "momentum": 0.9,
+                    "weight_decay": 5e-4,
+                    "amp_dtype": amp_name,
+                    "grad_scale": gscale,
+                },
+            )
+            opt_st = torch.optim.SGD(
+                m_st.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4
+            )
+            opt_st.zero_grad()
+            if amp_name != "float32":
+                with torch.amp.autocast("cuda", dtype=pt_amp_dtype):
+                    st_logits = m_st(x_st)
+                    st_loss = nn.functional.cross_entropy(st_logits, t_st)
+            else:
+                st_logits = m_st(x_st)
+                st_loss = nn.functional.cross_entropy(st_logits, t_st)
+            (st_loss * gscale).backward()
+            if gscale > 1.0:
+                for p in m_st.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(1.0 / gscale)
+            st_grads_pt = {
+                n: p.grad.detach().float().cpu().numpy().copy()
+                for n, p in m_st.named_parameters()
+            }
+            opt_st.step()
+            run_infinitrain_align(binary, config_path, device, st_dir)
+            out_st = read_itvt(os.path.join(st_dir, "out.bin"))
+            st_m_logits = compute_metrics(
+                out_st["logits"], st_logits.detach().float().cpu().numpy()
+            )
+            st_m_loss = compute_metrics(
+                out_st["loss"], np.array([float(st_loss.item())], dtype=np.float32)
+            )
+            st_m_global_grad = compute_metrics(
+                np.concatenate([out_st[f"grad.{n}"].ravel() for n in st_grads_pt]),
+                np.concatenate([g_pt.ravel() for g_pt in st_grads_pt.values()]),
+            )
+            st_max_upd = max(
+                compute_metrics(out_st[f"updated.{n}"], p.detach().cpu().numpy())[
+                    "max_abs"
+                ]
+                for n, p in m_st.named_parameters()
+            )
+            if amp_name == "float32":
+                assert st_m_logits["max_abs"] <= logits_tol, f"st logits: {st_m_logits}"
+                assert (
+                    st_m_global_grad["rel_l2"] <= grad_tol
+                ), f"st grad: {st_m_global_grad}"
+                assert st_max_upd <= 1e-5, f"st upd: {st_max_upd}"
+            elif amp_name == "float16":
+                assert (
+                    st_m_logits["rel_l2"] <= 5e-3
+                ), f"{model_name} fp16 logits: {st_m_logits}"
+                assert (
+                    st_m_global_grad["rel_l2"] <= 1.5e-2
+                ), f"{model_name} fp16 grad: {st_m_global_grad}"
+                assert st_max_upd <= 2e-3, f"{model_name} fp16 upd: {st_max_upd}"
+            else:
+                assert (
+                    st_m_logits["rel_l2"] <= 3.5e-2
+                ), f"{model_name} bf16 logits: {st_m_logits}"
+                assert (
+                    st_m_global_grad["rel_l2"] <= 5e-2
+                ), f"{model_name} bf16 grad: {st_m_global_grad}"
+                assert st_max_upd <= 1.5e-2, f"{model_name} bf16 upd: {st_max_upd}"
+            results.append(
+                {
+                    "suite": f"safetensors_{amp_name}",
+                    "name": f"{model_name}_safetensors_{amp_name}",
+                    "device": device,
+                    "logits": st_m_logits,
+                    "loss_abs": st_m_loss["max_abs"],
+                    "global_grad": st_m_global_grad,
+                    "max_updated_param_abs": st_max_upd,
+                }
+            )
+
         # 10-step identical mini-batch training trajectory alignment (real CIFAR-10 if available)
         torch.manual_seed(777)
         m_multi = build_model(model_name, config_path).to(device)
@@ -947,12 +1101,19 @@ def align_models(
 def benchmark_pytorch(config_path: str, device: str, steps: int = 20) -> List[dict]:
     rows = []
     for model_name in ["resnet18", "mobilenet_v2"]:
-        for bs in [32, 64, 128, 256]:
+        bench_configs = [(bs, "float32") for bs in [32, 64, 128, 256]]
+        if device == "cuda":
+            bench_configs.extend([(128, "bfloat16"), (128, "float16")])
+        for bs, dt_name in bench_configs:
             m = build_model(model_name, config_path).to(device)
             m.train(True)
             opt = torch.optim.SGD(
                 m.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4
             )
+            scaler = torch.amp.GradScaler(
+                "cuda", enabled=(device == "cuda" and dt_name == "float16")
+            )
+            pt_amp = torch.bfloat16 if dt_name == "bfloat16" else torch.float16
             x = torch.randn(bs, 3, 32, 32, device=device)
             t = torch.randint(0, 10, (bs,), device=device, dtype=torch.int64)
             if device == "cuda":
@@ -964,9 +1125,16 @@ def benchmark_pytorch(config_path: str, device: str, steps: int = 20) -> List[di
                         torch.cuda.reset_peak_memory_stats()
                     t0 = time.perf_counter()
                 opt.zero_grad()
-                loss = nn.functional.cross_entropy(m(x), t)
-                loss.backward()
-                opt.step()
+                if dt_name != "float32":
+                    with torch.amp.autocast("cuda", dtype=pt_amp):
+                        loss = nn.functional.cross_entropy(m(x), t)
+                    scaler.scale(loss).backward()
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss = nn.functional.cross_entropy(m(x), t)
+                    loss.backward()
+                    opt.step()
             if device == "cuda":
                 torch.cuda.synchronize()
             secs = time.perf_counter() - t0
@@ -978,12 +1146,16 @@ def benchmark_pytorch(config_path: str, device: str, steps: int = 20) -> List[di
             rows.append(
                 {
                     "model": model_name,
+                    "dtype": dt_name,
                     "batch_size": bs,
                     "avg_step_ms": (secs * 1000.0) / steps,
                     "imgs_per_sec": (steps * bs) / secs,
                     "peak_mem_mb": peak_mb,
                 }
             )
+            del m, opt, x, t
+            if device == "cuda":
+                torch.cuda.empty_cache()
     return rows
 
 
@@ -1002,12 +1174,12 @@ def main() -> None:
     parser.add_argument(
         "--export_weights",
         default="",
-        help="Export weights path (.ckpt for native InfiniTrain CKPT format, .bin for ITVT format)",
+        help="Export weights path (.safetensors, .ckpt, or .bin)",
     )
     parser.add_argument(
         "--export_format",
         default="auto",
-        choices=["auto", "ckpt", "itvt"],
+        choices=["auto", "safetensors", "ckpt", "itvt"],
         help="Binary weight format when --export_weights is specified",
     )
     parser.add_argument(
@@ -1025,10 +1197,17 @@ def main() -> None:
     if args.export_weights:
         torch.manual_seed(42)
         m = build_model(args.model, args.config)
+        use_safetensors = args.export_format == "safetensors" or (
+            args.export_format == "auto"
+            and args.export_weights.endswith(".safetensors")
+        )
         use_ckpt = args.export_format == "ckpt" or (
             args.export_format == "auto" and args.export_weights.endswith(".ckpt")
         )
-        if use_ckpt:
+        if use_safetensors:
+            save_safetensors(args.export_weights, m.state_dict())
+            fmt_name = "SAFETENSORS"
+        elif use_ckpt:
             save_ckpt(args.export_weights, m.state_dict())
             fmt_name = "CKPT"
         else:
@@ -1063,7 +1242,7 @@ def main() -> None:
         summary["pytorch_benchmark"] = benchmark_pytorch(args.config, dev)
         for row in summary["pytorch_benchmark"]:
             print(
-                f"[PyTorch {dev}] {row['model']} bs={row['batch_size']} "
+                f"[PyTorch {dev}] {row['model']} {row['dtype']} bs={row['batch_size']} "
                 f"step={row['avg_step_ms']:.3f}ms imgs/s={row['imgs_per_sec']:.1f} "
                 f"peak_mb={row['peak_mem_mb']:.1f}"
             )

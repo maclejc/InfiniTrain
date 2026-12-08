@@ -16,6 +16,9 @@ DataType ParseDtype(std::string_view dtype) {
   if (dtype == kDtypeBF16) {
     return DataType::kBFLOAT16;
   }
+  if (dtype == kDtypeFP16) {
+    return DataType::kFLOAT16;
+  }
   LOG(FATAL) << "Datatype " << dtype << " not supported.";
   return DataType::kFLOAT32;
 }

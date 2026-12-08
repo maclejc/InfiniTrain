@@ -13,6 +13,7 @@
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/grad_scaler.h"
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/container.h"
@@ -417,6 +418,86 @@ TEST_P(VisionOpsTest, SequentialDoesNotMutateInputVector) {
   auto residual = inputs[0] + out[0];
   // ReLU({1, -2}) = {1, 0}; x + ReLU(x) = {2, -2}
   test::ExpectTensorFloatEqual(residual, {2.0f, -2.0f});
+}
+
+TEST_P(VisionOpsTest, Conv2dDilatedAndMultipliedDepthwiseForwardBackward) {
+  const auto dev = GetDevice();
+
+  // 1) Dilated 3x3 Conv2d (in=1, out=1, k=3, s=1, p=2, dilation=2, bias=false)
+  {
+    nn::Conv2d conv(1, 1, 3, 1, 2, 2, 1, false, dev);
+    *conv.mutable_parameter("weight") =
+        MakeTensor({1, 1, 3, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9}, dev, true);
+    auto x = MakeTensor({1, 1, 3, 3}, std::vector<float>(9, 1.0f), dev, true);
+    auto y = conv.Forward({x})[0];
+    EXPECT_EQ(y->Dims(), (std::vector<int64_t>{1, 1, 3, 3}));
+    test::ExpectTensorNear(y, {28, 13, 24, 11, 5, 9, 16, 7, 12}, 1e-4f);
+    BackwardOnes(y);
+    test::ExpectTensorNear(x->grad(), {12, 7, 16, 9, 5, 11, 24, 13, 28}, 1e-4f);
+    test::ExpectTensorNear(conv.parameter("weight")->grad(),
+                           {1, 3, 1, 3, 9, 3, 1, 3, 1}, 1e-4f);
+  }
+
+  // 2) Multiplied Depthwise Conv2d (in=2, out=4, k=2, s=1, p=0, groups=2,
+  // channel_multiplier=2, bias=true)
+  {
+    nn::Conv2d dw(2, 4, 2, 1, 0, 1, 2, true, dev);
+    *dw.mutable_parameter("weight") = MakeTensor(
+        {4, 1, 2, 2}, {1, 1, 1, 1, 2, 0, 0, 2, 1, 2, 3, 4, -1, -1, -1, -1}, dev,
+        true);
+    *dw.mutable_parameter("bias") =
+        MakeTensor({4}, {0.5f, -0.5f, 1.0f, 2.0f}, dev, true);
+    auto x = MakeTensor({1, 2, 2, 2}, {1, 2, 3, 4, 2, 2, 2, 2}, dev, true);
+    auto y = dw.Forward({x})[0];
+    EXPECT_EQ(y->Dims(), (std::vector<int64_t>{1, 4, 1, 1}));
+    test::ExpectTensorNear(y, {10.5f, 9.5f, 21.0f, -6.0f}, 1e-4f);
+    BackwardOnes(y);
+    test::ExpectTensorNear(x->grad(), {3, 1, 1, 3, 0, 1, 2, 3}, 1e-4f);
+    test::ExpectTensorNear(dw.parameter("weight")->grad(),
+                           {1, 2, 3, 4, 1, 2, 3, 4, 2, 2, 2, 2, 2, 2, 2, 2},
+                           1e-4f);
+    test::ExpectTensorNear(dw.parameter("bias")->grad(), {1, 1, 1, 1}, 1e-4f);
+  }
+}
+
+TEST_P(VisionOpsTest, GradScalerUnscaleStepSkipBackoffAndStateDict) {
+  const auto dev = GetDevice();
+  auto w = MakeTensor({2}, {1.0f, -2.0f}, dev, true);
+  optimizers::SGD opt(NamedParameterList{{"w", w}}, 0.5f, 0.0f, 0.0f, 0.0f,
+                      false);
+  GradScaler scaler(8.0f, 2.0f, 0.5f, 2, true);
+
+  // Step 1: Scale(w * 1.0) scales grad {2, -1} by 8 -> {16, -8}, then Unscale
+  // restores {2, -1} -> w = {0, -1.5}
+  opt.ZeroGrad();
+  scaler.Scale(w * 1.0f)->Backward(MakeTensor({2}, {2.0f, -1.0f}, dev, false));
+  EXPECT_TRUE(scaler.Step(opt));
+  scaler.Update();
+  test::ExpectTensorNear(w, {0.0f, -1.5f}, 1e-5f);
+  EXPECT_FLOAT_EQ(scaler.get_scale(), 8.0f);
+
+  // Step 2: finite grad {1, 2} -> w = {-0.5, -2.5};
+  // growth_tracker hits growth_interval=2 -> scale doubles to 16.0
+  opt.ZeroGrad();
+  scaler.Scale(w * 1.0f)->Backward(MakeTensor({2}, {1.0f, 2.0f}, dev, false));
+  EXPECT_TRUE(scaler.Step(opt));
+  scaler.Update();
+  test::ExpectTensorNear(w, {-0.5f, -2.5f}, 1e-5f);
+  EXPECT_FLOAT_EQ(scaler.get_scale(), 16.0f);
+
+  // Step 3: Inf overflow -> optimizer step skipped, parameter unchanged,
+  // scale backs off from 16.0 to 8.0
+  opt.ZeroGrad();
+  (w * 1.0f)->Backward(MakeTensor({2}, {INFINITY, 16.0f}, dev, false));
+  EXPECT_FALSE(scaler.Step(opt));
+  scaler.Update();
+  test::ExpectTensorNear(w, {-0.5f, -2.5f}, 1e-5f);
+  EXPECT_FLOAT_EQ(scaler.get_scale(), 8.0f);
+  EXPECT_EQ(scaler.found_inf_steps(), 1);
+
+  GradScaler restored(64.0f);
+  restored.LoadStateDict(scaler.StateDict());
+  EXPECT_FLOAT_EQ(restored.get_scale(), 8.0f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(VisionOpsTest);

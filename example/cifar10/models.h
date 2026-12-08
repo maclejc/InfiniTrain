@@ -123,4 +123,14 @@ void SaveNamedTensorsBin(
 void LoadNamedTensorsBin(const std::string &path, nn::Module &model,
                          bool strict = true);
 
+void SaveSafetensors(
+    const std::string &path,
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>> &tensors);
+
+std::unordered_map<std::string, std::shared_ptr<Tensor>> ReadSafetensors(
+    const std::string &path);
+
+void LoadSafetensors(const std::string &path, nn::Module &model,
+                     bool strict = true);
+
 }  // namespace infini_train::vision

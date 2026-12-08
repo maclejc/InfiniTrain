@@ -51,8 +51,8 @@ Conv2d::Conv2d(int64_t in_channels, int64_t out_channels,
   CHECK_GT(stride_[1], 0);
   CHECK_GE(padding_[0], 0);
   CHECK_GE(padding_[1], 0);
-  CHECK_EQ(dilation_[0], 1) << "MVP Conv2d only supports dilation == 1";
-  CHECK_EQ(dilation_[1], 1) << "MVP Conv2d only supports dilation == 1";
+  CHECK_GT(dilation_[0], 0);
+  CHECK_GT(dilation_[1], 0);
 
   device_ = device;
   parameters_[kParamWeightName] =
@@ -99,6 +99,8 @@ const std::array<int64_t, 2> &Conv2d::kernel_size() const {
 const std::array<int64_t, 2> &Conv2d::stride() const { return stride_; }
 
 const std::array<int64_t, 2> &Conv2d::padding() const { return padding_; }
+
+const std::array<int64_t, 2> &Conv2d::dilation() const { return dilation_; }
 
 void Conv2d::ResetParameters() {
   init::KaimingUniform(parameters_[kParamWeightName], std::sqrt(5.0f));

@@ -151,6 +151,11 @@ class JsonParser {
       }
       return v;
     }
+    if (c == 'n') {
+      CHECK_EQ(src_.compare(pos_, 4, "null"), 0);
+      pos_ += 4;
+      return JsonValue{};
+    }
     size_t idx = 0;
     const double num = std::stod(src_.substr(pos_), &idx);
     CHECK_GT(idx, 0u) << "Invalid JSON number near pos " << pos_;
@@ -574,6 +579,193 @@ void LoadNamedTensorsBin(const std::string &path, nn::Module &model,
     auto it = loaded.find(key);
     if (it == loaded.end()) {
       CHECK(!strict) << "Missing key in ITVT file: " << key;
+      continue;
+    }
+    std::shared_ptr<Tensor> src_t = it->second;
+    if (src_t->Dims().empty() && target->Dims() == std::vector<int64_t>{1}) {
+      auto reshaped =
+          std::make_shared<Tensor>(target->Dims(), src_t->Dtype(), Device());
+      std::memcpy(reshaped->DataPtr(), src_t->DataPtr(), src_t->SizeInBytes());
+      src_t = reshaped;
+    } else {
+      CHECK(src_t->Dims() == target->Dims()) << "Shape mismatch for " << key;
+    }
+    Tensor moved = src_t->To(target->GetDevice());
+    if (moved.Dtype() != target->Dtype()) {
+      moved = moved.To(target->Dtype());
+    }
+    target->CopyFrom(moved);
+  }
+}
+
+namespace {
+
+std::string EscapeJsonString(const std::string &s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (c == '"' || c == '\\') {
+      out.push_back('\\');
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
+std::string SafetensorsDtypeCode(DataType dt) {
+  switch (dt) {
+    case DataType::kFLOAT32:
+      return "F32";
+    case DataType::kFLOAT16:
+      return "F16";
+    case DataType::kBFLOAT16:
+      return "BF16";
+    case DataType::kINT64:
+      return "I64";
+    case DataType::kINT32:
+      return "I32";
+    case DataType::kUINT8:
+      return "U8";
+    case DataType::kBOOL:
+      return "BOOL";
+    default:
+      LOG(FATAL) << "Unsupported DataType for safetensors export: "
+                 << static_cast<int>(dt);
+      return "F32";
+  }
+}
+
+DataType ParseSafetensorsDtype(const std::string &code) {
+  if (code == "F32") {
+    return DataType::kFLOAT32;
+  }
+  if (code == "F16") {
+    return DataType::kFLOAT16;
+  }
+  if (code == "BF16") {
+    return DataType::kBFLOAT16;
+  }
+  if (code == "I64") {
+    return DataType::kINT64;
+  }
+  if (code == "I32") {
+    return DataType::kINT32;
+  }
+  if (code == "U8") {
+    return DataType::kUINT8;
+  }
+  if (code == "BOOL") {
+    return DataType::kBOOL;
+  }
+  LOG(FATAL) << "Unsupported safetensors dtype code: " << code;
+  return DataType::kFLOAT32;
+}
+
+}  // namespace
+
+void SaveSafetensors(
+    const std::string &path,
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>> &tensors) {
+  std::vector<std::string> keys;
+  keys.reserve(tensors.size());
+  for (const auto &[k, _] : tensors) {
+    keys.push_back(k);
+  }
+  std::sort(keys.begin(), keys.end());
+
+  std::vector<Tensor> cpu_tensors;
+  cpu_tensors.reserve(keys.size());
+  std::string header = R"({"__metadata__":{"format":"infinitrain"})";
+  uint64_t offset = 0;
+
+  for (const auto &key : keys) {
+    cpu_tensors.push_back(tensors.at(key)->To(Device()));
+    const Tensor &cpu_t = cpu_tensors.back();
+    const uint64_t nbytes = static_cast<uint64_t>(cpu_t.SizeInBytes());
+    header += ",\"" + EscapeJsonString(key) + "\":{\"dtype\":\"" +
+              SafetensorsDtypeCode(cpu_t.Dtype()) + "\",\"shape\":[";
+    const auto &dims = cpu_t.Dims();
+    for (size_t i = 0; i < dims.size(); ++i) {
+      if (i > 0) {
+        header.push_back(',');
+      }
+      header += std::to_string(dims[i]);
+    }
+    header += "],\"data_offsets\":[" + std::to_string(offset) + "," +
+              std::to_string(offset + nbytes) + "]}";
+    offset += nbytes;
+  }
+  header.push_back('}');
+  while (header.size() % 8 != 0) {
+    header.push_back(' ');
+  }
+
+  std::ofstream ofs(path, std::ios::binary);
+  CHECK(ofs.is_open()) << "Failed to open safetensors file for write: " << path;
+  const uint64_t header_len = static_cast<uint64_t>(header.size());
+  ofs.write(reinterpret_cast<const char *>(&header_len), sizeof(header_len));
+  ofs.write(header.data(), static_cast<std::streamsize>(header.size()));
+  for (const auto &cpu_t : cpu_tensors) {
+    ofs.write(reinterpret_cast<const char *>(cpu_t.DataPtr()),
+              static_cast<std::streamsize>(cpu_t.SizeInBytes()));
+  }
+  CHECK(ofs.good()) << "Failed writing safetensors file: " << path;
+}
+
+std::unordered_map<std::string, std::shared_ptr<Tensor>> ReadSafetensors(
+    const std::string &path) {
+  std::ifstream ifs(path, std::ios::binary);
+  CHECK(ifs.is_open()) << "Failed to open safetensors file for read: " << path;
+  uint64_t header_len = 0;
+  ifs.read(reinterpret_cast<char *>(&header_len), sizeof(header_len));
+  CHECK(ifs.good() && header_len > 0 && header_len <= (100ULL << 20))
+      << "Invalid safetensors header length in " << path;
+
+  std::string header(static_cast<size_t>(header_len), '\0');
+  ifs.read(header.data(), static_cast<std::streamsize>(header_len));
+  CHECK(ifs.good()) << "Truncated safetensors JSON header in " << path;
+
+  const JsonValue root = JsonParser(header).Parse();
+  CHECK_EQ(static_cast<int>(root.type), static_cast<int>(JsonValue::kObject));
+  const std::streamoff data_base =
+      static_cast<std::streamoff>(sizeof(uint64_t) + header_len);
+
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> loaded;
+  for (const auto &[key, meta] : root.obj_val) {
+    if (key == "__metadata__") {
+      continue;
+    }
+    const DataType dt = ParseSafetensorsDtype(meta.At("dtype").str_val);
+    std::vector<int64_t> dims;
+    for (const auto &d : meta.At("shape").arr_val) {
+      dims.push_back(d.AsInt());
+    }
+    const auto &offsets = meta.At("data_offsets").arr_val;
+    CHECK_EQ(offsets.size(), 2u);
+    const int64_t begin = offsets[0].AsInt();
+    const int64_t end = offsets[1].AsInt();
+    CHECK_GE(begin, 0);
+    CHECK_GE(end, begin);
+
+    auto t = std::make_shared<Tensor>(dims, dt, Device());
+    CHECK_EQ(static_cast<size_t>(end - begin), t->SizeInBytes())
+        << "Safetensors byte size mismatch for tensor " << key;
+    ifs.seekg(data_base + static_cast<std::streamoff>(begin));
+    ifs.read(reinterpret_cast<char *>(t->DataPtr()),
+             static_cast<std::streamsize>(t->SizeInBytes()));
+    CHECK(ifs.good()) << "Truncated safetensors payload for tensor " << key;
+    loaded.emplace(key, std::move(t));
+  }
+  return loaded;
+}
+
+void LoadSafetensors(const std::string &path, nn::Module &model, bool strict) {
+  const auto loaded = ReadSafetensors(path);
+  auto state = model.StateDict();
+  for (const auto &[key, target] : state) {
+    auto it = loaded.find(key);
+    if (it == loaded.end()) {
+      CHECK(!strict) << "Missing key in safetensors file: " << key;
       continue;
     }
     std::shared_ptr<Tensor> src_t = it->second;

@@ -39,6 +39,7 @@ class Conv2d : public CloneableModule<Conv2d> {
   const std::array<int64_t, 2> &kernel_size() const;
   const std::array<int64_t, 2> &stride() const;
   const std::array<int64_t, 2> &padding() const;
+  const std::array<int64_t, 2> &dilation() const;
 
  private:
   void ResetParameters();

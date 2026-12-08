@@ -1,6 +1,6 @@
 # InfiniTrain CIFAR-10 Vision Training & PyTorch Alignment
 
-This directory provides end-to-end convolutional vision model training (`ResNet-18` and `MobileNetV2`), PyTorch numerical alignment, checkpointing, BF16 autocast mixed precision, and 2-GPU DistributedDataParallel (DDP) support on InfiniTrain.
+This directory provides end-to-end convolutional vision model training (`ResNet-18` and `MobileNetV2`), PyTorch numerical alignment, checkpointing, native `.safetensors` / `.ckpt` weight import & export, `BF16` and `FP16 + GradScaler` mixed-precision Tensor Core training, and 2-GPU DistributedDataParallel (DDP) support on InfiniTrain.
 
 ## 1. Environment & Build
 
@@ -61,9 +61,16 @@ Both C++ (`example/cifar10/models.{h,cc}`) and Python (`example/cifar10/scripts/
   --augment=true --load=checkpoints/resnet18/epoch_10
 ```
 
-### BF16 Autocast Mixed Precision
+### Mixed-Precision Training (`BF16` & `FP16 + GradScaler`)
 
 ```bash
+# FP16 Autocast + automatic dynamic GradScaler (Tensor Core Winograd F(2x2, 3x3))
+./build/cuda/cifar10 --model=resnet18 --device=cuda --dtype=float16 \
+  --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
+  --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 \
+  --augment=true --save=resnet18_fp16.safetensors
+
+# BF16 Autocast
 ./build/cuda/cifar10 --model=resnet18 --device=cuda --dtype=bfloat16 \
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
   --batch_size=128 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 \
@@ -95,12 +102,12 @@ Both C++ (`example/cifar10/models.{h,cc}`) and Python (`example/cifar10/scripts/
 ## 5. PyTorch Numerical Alignment, Weight Export & Kernel Comparison
 
 ```bash
-# Full CPU & CUDA numerical alignment suite vs PyTorch (113 assertions, TF32 disabled)
+# Full CPU & CUDA numerical alignment suite vs PyTorch (148 assertions, TF32 disabled)
 python3 example/cifar10/scripts/export_and_align.py --align --devices cpu cuda
 
-# Export PyTorch weights into InfiniTrain native CKPT format (.ckpt) or ITVT (.bin) and evaluate
-python3 example/cifar10/scripts/export_and_align.py --model=resnet18 --export_weights=/tmp/resnet18.ckpt
-./build/cuda/cifar10 --model=resnet18 --device=cuda --eval_only --load=/tmp/resnet18.ckpt \
+# Export PyTorch weights into standard .safetensors (or native .ckpt / .bin) and evaluate
+python3 example/cifar10/scripts/export_and_align.py --model=resnet18 --export_weights=/tmp/resnet18.safetensors
+./build/cuda/cifar10 --model=resnet18 --device=cuda --eval_only --load=/tmp/resnet18.safetensors \
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json
 
 # Compare 5-tier CUDA Conv2d kernels (naive / strided_gemm / gemm / default winograd / optional -DUSE_CUDNN=ON cudnn)

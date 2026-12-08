@@ -19,6 +19,9 @@
 5. **SGDR 余弦退火学习率调度**  
    Ilya Loshchilov, Frank Hutter. *SGDR: Stochastic Gradient Descent with Warm Restarts*. ICLR 2017 (arXiv:1608.03983).  
    链接：https://arxiv.org/abs/1608.03983
+6. **FP16 混合精度训练与动态损失缩放（Dynamic Loss Scaling / `GradScaler`）**  
+   Paulius Micikevicius, Sharan Narang, Jonah Alben, Gregory Diamos, Erich Elsen, David Garcia, Boris Ginsburg, Michael Houston, Oleksii Kuchaiev, Ganesh Venkatesh, Hao Wu. *Mixed Precision Training*. ICLR 2018 (arXiv:1710.03740).  
+   链接：https://arxiv.org/abs/1710.03740
 
 ## 2. 框架语义参考与官方文档
 
@@ -39,3 +42,6 @@
 5. **CIFAR-10 数据集二进制格式说明**  
    Alex Krizhevsky. *Learning Multiple Layers of Features from Tiny Images*, 2009.  
    链接：https://www.cs.toronto.edu/~kriz/cifar.html
+6. **Safetensors 二进制模型权重存储格式规范**  
+   HuggingFace Inc. *Safetensors: Simple, Safe Way to Store and Distribute Tensors*.  
+   链接：https://huggingface.co/docs/safetensors/index
