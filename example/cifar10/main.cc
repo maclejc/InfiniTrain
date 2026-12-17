@@ -1,12 +1,16 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -54,6 +58,11 @@
 #include "infini_train/include/profiler.h"
 #endif
 
+namespace infini_train::core {
+class Event;
+class Stream;
+}  // namespace infini_train::core
+
 DEFINE_string(model, "resnet18", "Model architecture: resnet18 | mobilenet_v2");
 DEFINE_string(config_path, "example/cifar10/model_config.json",
               "Shared JSON model config path");
@@ -89,6 +98,12 @@ DEFINE_int64(
 DEFINE_bool(bench_synthetic, false,
             "Pre-stage batch on device for pure compute step benchmark "
             "(matches PyTorch)");
+DEFINE_bool(prefetch, true,
+            "Use pinned-memory double-buffered async H2D prefetch on CUDA");
+DEFINE_int64(image_size, 32,
+             "Input spatial resolution for synthetic compute benchmark");
+DEFINE_int32(cifar_stem_override, -1,
+             "Override model_config cifar_stem (-1=JSON, 0=ImageNet, 1=CIFAR)");
 DEFINE_string(align_dir, "",
               "Run PyTorch alignment scenario from manifest in directory");
 DEFINE_string(profile_prefix, "",
@@ -159,6 +174,185 @@ float ScalarLoss(const std::shared_ptr<Tensor> &loss_tensor) {
                      : loss_tensor->To(DataType::kFLOAT32).To(Device());
   return *static_cast<const float *>(cpu_t.DataPtr());
 }
+
+class AsyncBatchPrefetcher {
+ public:
+  AsyncBatchPrefetcher(const CIFAR10Dataset &dataset, size_t batch_size,
+                       size_t ddp_rank, size_t ddp_world_size, Device device,
+                       size_t max_batches = std::numeric_limits<size_t>::max(),
+                       bool loop = false)
+      : dataset_(dataset),
+        batch_size_(batch_size),
+        ddp_rank_(ddp_rank),
+        ddp_world_size_(ddp_world_size),
+        device_(device),
+        impl_(core::GetDeviceGuardImpl(device.type())),
+        loop_(loop) {
+    const size_t global_bs = batch_size_ * ddp_world_size_;
+    num_epoch_batches_ = dataset_.Size() / global_bs;
+    total_batches_ =
+        loop_ ? max_batches : std::min(num_epoch_batches_, max_batches);
+
+    core::DeviceGuard guard(device_);
+    h2d_stream_ = impl_->CreateStream(device_);
+    compute_stream_ = impl_->GetStream(device_);
+
+    const size_t img_elems = batch_size_ * CIFAR10Dataset::kChannels *
+                             CIFAR10Dataset::kHeight * CIFAR10Dataset::kWidth;
+    img_bytes_ = img_elems * sizeof(float);
+    lbl_bytes_ = batch_size_ * sizeof(int64_t);
+
+    for (auto &slot : slots_) {
+      void *hx = nullptr;
+      void *hy = nullptr;
+      impl_->MallocHost(&hx, img_bytes_);
+      impl_->MallocHost(&hy, lbl_bytes_);
+      slot.host_x = static_cast<float *>(hx);
+      slot.host_y = static_cast<int64_t *>(hy);
+      slot.dev_x = std::make_shared<Tensor>(
+          std::vector<int64_t>{static_cast<int64_t>(batch_size_),
+                               CIFAR10Dataset::kChannels,
+                               CIFAR10Dataset::kHeight, CIFAR10Dataset::kWidth},
+          DataType::kFLOAT32, device_);
+      slot.dev_y = std::make_shared<Tensor>(
+          std::vector<int64_t>{static_cast<int64_t>(batch_size_)},
+          DataType::kINT64, device_);
+      impl_->EventCreate(&slot.h2d_done);
+      impl_->EventCreate(&slot.compute_done);
+    }
+
+    worker_ = std::thread(&AsyncBatchPrefetcher::WorkerLoop, this);
+  }
+
+  ~AsyncBatchPrefetcher() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+    core::DeviceGuard guard(device_);
+    impl_->SynchronizeStream(h2d_stream_);
+    for (auto &slot : slots_) {
+      impl_->EventDestroy(slot.h2d_done);
+      impl_->EventDestroy(slot.compute_done);
+      impl_->FreeHost(slot.host_x);
+      impl_->FreeHost(slot.host_y);
+    }
+    impl_->DestroyStream(h2d_stream_);
+  }
+
+  bool Next(int &slot_idx, std::shared_ptr<Tensor> &x,
+            std::shared_ptr<Tensor> &y) {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [&]() {
+      return slots_[next_slot_].state == SlotState::kReady ||
+             slots_[next_slot_].state == SlotState::kDone || stop_;
+    });
+    if (stop_ || slots_[next_slot_].state == SlotState::kDone) {
+      return false;
+    }
+    slot_idx = next_slot_;
+    next_slot_ = 1 - next_slot_;
+    impl_->StreamWaitEvent(compute_stream_, slots_[slot_idx].h2d_done, 0);
+    x = slots_[slot_idx].dev_x;
+    y = slots_[slot_idx].dev_y;
+    return true;
+  }
+
+  void Release(int slot_idx) {
+    impl_->EventRecord(slots_[slot_idx].compute_done, compute_stream_);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      slots_[slot_idx].used_once = true;
+      slots_[slot_idx].state = SlotState::kEmpty;
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  enum class SlotState { kEmpty, kReady, kDone };
+
+  struct Slot {
+    float *host_x = nullptr;
+    int64_t *host_y = nullptr;
+    std::shared_ptr<Tensor> dev_x;
+    std::shared_ptr<Tensor> dev_y;
+    core::Event *h2d_done = nullptr;
+    core::Event *compute_done = nullptr;
+    SlotState state = SlotState::kEmpty;
+    bool used_once = false;
+  };
+
+  void WorkerLoop() {
+    impl_->SetDevice(device_);
+    int write_slot = 0;
+    size_t step = 0;
+    while (true) {
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&]() {
+          return stop_ || slots_[write_slot].state == SlotState::kEmpty;
+        });
+        if (stop_) {
+          break;
+        }
+        if (step >= total_batches_) {
+          slots_[write_slot].state = SlotState::kDone;
+          cv_.notify_all();
+          break;
+        }
+      }
+
+      auto &slot = slots_[write_slot];
+      if (slot.used_once) {
+        impl_->EventSynchronize(slot.compute_done);
+      }
+
+      const size_t batch_idx =
+          num_epoch_batches_ > 0 ? (step % num_epoch_batches_) : 0;
+      const size_t start_idx =
+          (batch_idx * ddp_world_size_ + ddp_rank_) * batch_size_;
+      dataset_.ReadBatchInto(start_idx, batch_size_, slot.host_x, slot.host_y);
+
+      impl_->MemcpyAsync(slot.dev_x->DataPtr(), slot.host_x, img_bytes_,
+                         core::MemcpyKind::kH2D, h2d_stream_);
+      impl_->MemcpyAsync(slot.dev_y->DataPtr(), slot.host_y, lbl_bytes_,
+                         core::MemcpyKind::kH2D, h2d_stream_);
+      impl_->EventRecord(slot.h2d_done, h2d_stream_);
+
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        slot.state = SlotState::kReady;
+      }
+      cv_.notify_all();
+      ++step;
+      write_slot = 1 - write_slot;
+    }
+  }
+
+  const CIFAR10Dataset &dataset_;
+  size_t batch_size_ = 0;
+  size_t ddp_rank_ = 0;
+  size_t ddp_world_size_ = 1;
+  size_t num_epoch_batches_ = 0;
+  size_t total_batches_ = 0;
+  size_t img_bytes_ = 0;
+  size_t lbl_bytes_ = 0;
+  Device device_;
+  core::DeviceGuardImpl *impl_ = nullptr;
+  core::Stream *h2d_stream_ = nullptr;
+  core::Stream *compute_stream_ = nullptr;
+  bool loop_ = false;
+  std::array<Slot, 2> slots_;
+  int next_slot_ = 0;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool stop_ = false;
+  std::thread worker_;
+};
 
 void SaveExtraState(const std::filesystem::path &ckpt_dir, int64_t next_epoch,
                     int64_t global_step, const CIFAR10Dataset &ds,
@@ -243,25 +437,47 @@ int RunAlignMode(const Device &device) {
       }
       mod = conv;
       y = conv->Forward({x})[0];
-    } else if (op == "batchnorm2d") {
+    } else if (op == "batchnorm2d" || op == "fused_bn_act") {
       const int64_t c = std::stoll(m.at("in_ch"));
       const bool training = (std::stoi(m.at("training")) != 0);
-      auto bn = std::make_shared<nn::BatchNorm2d>(c, 1e-5f, 0.1f, device);
-      bn->mutable_parameter("weight")->get()->CopyFrom(
-          inputs.at("weight")->To(device));
-      bn->mutable_parameter("bias")->get()->CopyFrom(
-          inputs.at("bias")->To(device));
-      bn->mutable_buffer("running_mean")
-          ->get()
-          ->CopyFrom(inputs.at("running_mean")->To(device));
-      bn->mutable_buffer("running_var")
-          ->get()
-          ->CopyFrom(inputs.at("running_var")->To(device));
+      const bool affine =
+          m.count("affine") ? (std::stoi(m.at("affine")) != 0) : true;
+      const bool track = m.count("track_running_stats")
+                             ? (std::stoi(m.at("track_running_stats")) != 0)
+                             : true;
+      const int act = m.count("activation") ? std::stoi(m.at("activation")) : 0;
+      const DataType amp_dtype = m.count("amp_dtype")
+                                     ? ParseDtype(m.at("amp_dtype"))
+                                     : DataType::kFLOAT32;
+
+      auto bn = std::make_shared<nn::BatchNorm2d>(c, 1e-5f, 0.1f, device,
+                                                  affine, track);
+      if (affine) {
+        bn->mutable_parameter("weight")->get()->CopyFrom(
+            inputs.at("weight")->To(device));
+        bn->mutable_parameter("bias")->get()->CopyFrom(
+            inputs.at("bias")->To(device));
+      }
+      if (track) {
+        bn->mutable_buffer("running_mean")
+            ->get()
+            ->CopyFrom(inputs.at("running_mean")->To(device));
+        bn->mutable_buffer("running_var")
+            ->get()
+            ->CopyFrom(inputs.at("running_var")->To(device));
+      }
+      bn->set_activation(static_cast<nn::BnActivation>(act));
       bn->Train(training);
       mod = bn;
+      if (amp_dtype != DataType::kFLOAT32) {
+        x = std::make_shared<Tensor>(x->To(amp_dtype));
+        x->set_requires_grad(true);
+      }
       y = bn->Forward({x})[0];
-      outputs["running_mean"] = bn->buffer("running_mean");
-      outputs["running_var"] = bn->buffer("running_var");
+      if (track) {
+        outputs["running_mean"] = bn->buffer("running_mean");
+        outputs["running_var"] = bn->buffer("running_var");
+      }
     } else if (op == "relu") {
       nn::ReLU relu;
       y = relu.Forward({x})[0];
@@ -298,6 +514,9 @@ int RunAlignMode(const Device &device) {
 
     outputs["y"] = y;
     auto grad_y = std::make_shared<Tensor>(inputs.at("grad_y")->To(device));
+    if (grad_y->Dtype() != y->Dtype()) {
+      grad_y = std::make_shared<Tensor>(grad_y->To(y->Dtype()));
+    }
     y->Backward(grad_y);
     outputs["dx"] = x->grad();
     if (mod) {
@@ -324,8 +543,10 @@ int RunAlignMode(const Device &device) {
     const bool use_scaler = (grad_scale > 1.0f);
     GradScaler scaler(grad_scale, 2.0f, 0.5f, 2000, use_scaler);
 
-    auto model =
-        vision::BuildVisionModel(model_name, FLAGS_config_path, device, 42);
+    const int stem_ovr =
+        m.count("cifar_stem") ? std::stoi(m.at("cifar_stem")) : -1;
+    auto model = vision::BuildVisionModel(model_name, FLAGS_config_path, device,
+                                          42, stem_ovr);
     if (fs::exists(dir / "weights.safetensors")) {
       vision::LoadSafetensors((dir / "weights.safetensors").string(), *model,
                               true);
@@ -408,8 +629,10 @@ int RunAlignMode(const Device &device) {
     const float lr = std::stof(m.at("lr"));
     const float momentum = std::stof(m.at("momentum"));
     const float wd = std::stof(m.at("weight_decay"));
-    auto model =
-        vision::BuildVisionModel(model_name, FLAGS_config_path, device, 42);
+    const int stem_ovr =
+        m.count("cifar_stem") ? std::stoi(m.at("cifar_stem")) : -1;
+    auto model = vision::BuildVisionModel(model_name, FLAGS_config_path, device,
+                                          42, stem_ovr);
     vision::LoadNamedTensorsBin((dir / "weights.bin").string(), *model, true);
     model->Train(true);
 
@@ -682,6 +905,11 @@ void TrainWorker(const parallel::Rank &rank) {
     }
   }
 
+  std::optional<core::DeviceGuard> worker_device_guard;
+  if (device_type != Device::DeviceType::kCPU) {
+    worker_device_guard.emplace(device);
+  }
+
   if (FLAGS_verify_shards) {
     if (rank.IsMainRank()) {
       RunVerifyShards(device);
@@ -701,8 +929,9 @@ void TrainWorker(const parallel::Rank &rank) {
   auto test_dataset = std::make_shared<CIFAR10Dataset>(FLAGS_data_dir, false,
                                                        false, FLAGS_seed);
 
-  std::shared_ptr<nn::Module> model = vision::BuildVisionModel(
-      FLAGS_model, FLAGS_config_path, device, FLAGS_seed);
+  std::shared_ptr<nn::Module> model =
+      vision::BuildVisionModel(FLAGS_model, FLAGS_config_path, device,
+                               FLAGS_seed, FLAGS_cifar_stem_override);
   if (!FLAGS_load.empty() && FLAGS_load.ends_with(".bin")) {
     vision::LoadNamedTensorsBin(FLAGS_load, *model, true);
   } else if (!FLAGS_load.empty() && FLAGS_load.ends_with(".ckpt")) {
@@ -822,46 +1051,93 @@ void TrainWorker(const parallel::Rank &rank) {
 
   if (FLAGS_bench_steps > 0) {
     model->Train(true);
-    DistributedDataLoader bench_loader(
-        train_dataset, static_cast<size_t>(FLAGS_batch_size),
-        static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size));
-    auto it = bench_loader.begin();
     std::shared_ptr<Tensor> pre_x;
     std::shared_ptr<Tensor> pre_y;
     if (FLAGS_bench_synthetic) {
-      auto [raw_x0, raw_y0] = *it;
-      const int64_t b0 = raw_x0->Dims()[0];
-      pre_x = std::make_shared<Tensor>(
-          raw_x0
-              ->View({b0, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
-                      CIFAR10Dataset::kWidth})
-              ->To(device));
-      pre_y = std::make_shared<Tensor>(raw_y0->View({b0})->To(device));
+      if (FLAGS_image_size == CIFAR10Dataset::kHeight) {
+        DistributedDataLoader bench_loader(
+            train_dataset, static_cast<size_t>(FLAGS_batch_size),
+            static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size));
+        auto [raw_x0, raw_y0] = *bench_loader.begin();
+        const int64_t b0 = raw_x0->Dims()[0];
+        pre_x = std::make_shared<Tensor>(
+            raw_x0
+                ->View({b0, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
+                        CIFAR10Dataset::kWidth})
+                ->To(device));
+        pre_y = std::make_shared<Tensor>(raw_y0->View({b0})->To(device));
+      } else {
+        auto cpu_x = std::make_shared<Tensor>(
+            std::vector<int64_t>{FLAGS_batch_size, CIFAR10Dataset::kChannels,
+                                 FLAGS_image_size, FLAGS_image_size},
+            DataType::kFLOAT32, Device());
+        auto cpu_y = std::make_shared<Tensor>(
+            std::vector<int64_t>{FLAGS_batch_size}, DataType::kINT64, Device());
+        float *xp = static_cast<float *>(cpu_x->DataPtr());
+        const size_t x_n = cpu_x->NumElements();
+        for (size_t i = 0; i < x_n; ++i) {
+          xp[i] = static_cast<float>((i % 29) - 14) * 0.05f;
+        }
+        int64_t *yp = static_cast<int64_t *>(cpu_y->DataPtr());
+        for (int64_t i = 0; i < FLAGS_batch_size; ++i) {
+          yp[i] = i % CIFAR10Dataset::kNumClasses;
+        }
+        pre_x = std::make_shared<Tensor>(cpu_x->To(device));
+        pre_y = std::make_shared<Tensor>(cpu_y->To(device));
+      }
     }
+
+    const bool use_prefetch = (!FLAGS_bench_synthetic && FLAGS_prefetch &&
+                               device_type == Device::DeviceType::kCUDA);
+    std::optional<DistributedDataLoader> bench_loader;
+    std::optional<DataLoaderIterator> it;
+    std::unique_ptr<AsyncBatchPrefetcher> prefetcher;
     const int64_t warmup = 3;
+    if (!FLAGS_bench_synthetic) {
+      if (use_prefetch) {
+        prefetcher = std::make_unique<AsyncBatchPrefetcher>(
+            *train_dataset, static_cast<size_t>(FLAGS_batch_size),
+            static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size),
+            device, static_cast<size_t>(warmup + FLAGS_bench_steps), true);
+      } else {
+        bench_loader.emplace(
+            train_dataset, static_cast<size_t>(FLAGS_batch_size),
+            static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size));
+        it.emplace(bench_loader->begin());
+      }
+    }
+
     std::chrono::high_resolution_clock::time_point t_start;
     impl->ResetMemPoolHighWatermarks(device);
     for (int64_t s = 0; s < warmup + FLAGS_bench_steps; ++s) {
-      if (!FLAGS_bench_synthetic && it == bench_loader.end()) {
-        it = bench_loader.begin();
-      }
       if (s == warmup) {
         impl->SynchronizeDevice(device);
         impl->ResetMemPoolHighWatermarks(device);
+#ifdef PROFILE_MODE
+        Profiler::Instance().Reset();
+#endif
         t_start = std::chrono::high_resolution_clock::now();
       }
       std::shared_ptr<Tensor> x = pre_x;
       std::shared_ptr<Tensor> y = pre_y;
+      int slot_idx = -1;
       if (!FLAGS_bench_synthetic) {
-        auto [raw_x, raw_y] = *it;
-        ++it;
-        const int64_t b = raw_x->Dims()[0];
-        x = std::make_shared<Tensor>(
-            raw_x
-                ->View({b, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
-                        CIFAR10Dataset::kWidth})
-                ->To(device));
-        y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
+        if (use_prefetch) {
+          CHECK(prefetcher->Next(slot_idx, x, y));
+        } else {
+          if (*it == bench_loader->end()) {
+            *it = bench_loader->begin();
+          }
+          auto [raw_x, raw_y] = **it;
+          ++(*it);
+          const int64_t b = raw_x->Dims()[0];
+          x = std::make_shared<Tensor>(
+              raw_x
+                  ->View({b, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
+                          CIFAR10Dataset::kWidth})
+                  ->To(device));
+          y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
+        }
       }
       optimizer->ZeroGrad();
       std::shared_ptr<Tensor> loss;
@@ -875,8 +1151,11 @@ void TrainWorker(const parallel::Rank &rank) {
       }
       scaler.Scale(loss)->Backward();
       parallel::FinalizeModelGrads({model});
-      scaler.Step(*optimizer);
+      scaler.Step(*optimizer, ddp_pg);
       scaler.Update();
+      if (slot_idx >= 0) {
+        prefetcher->Release(slot_idx);
+      }
     }
     impl->SynchronizeDevice(device);
     const auto t_end = std::chrono::high_resolution_clock::now();
@@ -889,23 +1168,29 @@ void TrainWorker(const parallel::Rank &rank) {
     if (rank.IsMainRank()) {
       LOG(INFO) << std::format(
           "[Benchmark] model={} | device={} | dtype={} | mode={} | dp={} | "
-          "bs={} | steps={} | avg_step_ms={:.3f} | imgs/s={:.1f} | "
+          "bs={} | img={} | steps={} | avg_step_ms={:.3f} | imgs/s={:.1f} | "
           "peak_used_mb={} | peak_reserved_mb={}",
           FLAGS_model, FLAGS_device, FLAGS_dtype,
           FLAGS_bench_synthetic ? "compute" : "e2e", ddp_world_size,
-          FLAGS_batch_size, FLAGS_bench_steps,
+          FLAGS_batch_size, FLAGS_image_size, FLAGS_bench_steps,
           (secs * 1000.0) / FLAGS_bench_steps, imgs_per_sec, used_mb,
           reserved_mb);
     }
+#ifdef PROFILE_MODE
+    if (!FLAGS_profile_prefix.empty() && rank.IsMainRank()) {
+      Profiler::Instance().Report(FLAGS_profile_prefix + ".report",
+                                  Profiler::SortBy::kDeviceTimePercentage);
+      Profiler::Instance().PrintRecords(FLAGS_profile_prefix + ".records.log");
+    }
+#endif
     return;
   }
 
   for (int64_t epoch = start_epoch; epoch < FLAGS_epochs; ++epoch) {
     train_dataset->Shuffle(FLAGS_seed + static_cast<uint64_t>(epoch));
     model->Train(true);
-    DistributedDataLoader train_loader(
-        train_dataset, static_cast<size_t>(FLAGS_batch_size),
-        static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size));
+    const bool use_epoch_prefetch =
+        (FLAGS_prefetch && device_type == Device::DeviceType::kCUDA);
 
     if (FLAGS_verify_shards && rank.IsParallel()) {
       LOG(INFO) << "Rank " << rank.GlobalRank() << " shard first index="
@@ -918,16 +1203,9 @@ void TrainWorker(const parallel::Rank &rank) {
     int64_t epoch_samples = 0;
     int64_t step_in_epoch = 0;
 
-    for (const auto &[raw_x, raw_y] : train_loader) {
+    auto run_train_batch = [&](const std::shared_ptr<Tensor> &x,
+                               const std::shared_ptr<Tensor> &y, int64_t b) {
       const auto step_start = std::chrono::high_resolution_clock::now();
-      const int64_t b = raw_x->Dims()[0];
-      auto x = std::make_shared<Tensor>(
-          raw_x
-              ->View({b, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
-                      CIFAR10Dataset::kWidth})
-              ->To(device));
-      auto y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
-
       optimizer->ZeroGrad();
       std::shared_ptr<Tensor> loss;
       if (dtype != DataType::kFLOAT32) {
@@ -940,7 +1218,7 @@ void TrainWorker(const parallel::Rank &rank) {
       }
       scaler.Scale(loss)->Backward();
       parallel::FinalizeModelGrads({model});
-      scaler.Step(*optimizer);
+      scaler.Step(*optimizer, ddp_pg);
       scaler.Update();
 
       float lossf = ScalarLoss(loss);
@@ -970,9 +1248,43 @@ void TrainWorker(const parallel::Rank &rank) {
             epoch + 1, FLAGS_epochs, global_step, optimizer->learning_rate(),
             lossf, step_ms, step_imgs_s);
       }
+    };
 
-      if (FLAGS_max_steps > 0 && global_step >= FLAGS_max_steps) {
-        break;
+    if (use_epoch_prefetch) {
+      const size_t remaining_steps =
+          FLAGS_max_steps > 0 ? static_cast<size_t>(std::max<int64_t>(
+                                    0, FLAGS_max_steps - global_step))
+                              : std::numeric_limits<size_t>::max();
+      AsyncBatchPrefetcher prefetcher(
+          *train_dataset, static_cast<size_t>(FLAGS_batch_size),
+          static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size),
+          device, remaining_steps, false);
+      int slot_idx = -1;
+      std::shared_ptr<Tensor> x;
+      std::shared_ptr<Tensor> y;
+      while (prefetcher.Next(slot_idx, x, y)) {
+        run_train_batch(x, y, FLAGS_batch_size);
+        prefetcher.Release(slot_idx);
+        if (FLAGS_max_steps > 0 && global_step >= FLAGS_max_steps) {
+          break;
+        }
+      }
+    } else {
+      DistributedDataLoader train_loader(
+          train_dataset, static_cast<size_t>(FLAGS_batch_size),
+          static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size));
+      for (const auto &[raw_x, raw_y] : train_loader) {
+        const int64_t b = raw_x->Dims()[0];
+        auto x = std::make_shared<Tensor>(
+            raw_x
+                ->View({b, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
+                        CIFAR10Dataset::kWidth})
+                ->To(device));
+        auto y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
+        run_train_batch(x, y, b);
+        if (FLAGS_max_steps > 0 && global_step >= FLAGS_max_steps) {
+          break;
+        }
       }
     }
 

@@ -8,6 +8,9 @@
 namespace infini_train {
 class Optimizer;
 class Tensor;
+namespace nn::parallel {
+class ProcessGroup;
+}  // namespace nn::parallel
 
 class GradScaler {
  public:
@@ -16,8 +19,10 @@ class GradScaler {
                       int64_t growth_interval = 2000, bool enabled = true);
 
   std::shared_ptr<Tensor> Scale(const std::shared_ptr<Tensor> &loss) const;
-  void Unscale(Optimizer &optimizer);
-  bool Step(Optimizer &optimizer);
+  void Unscale(Optimizer &optimizer,
+               const nn::parallel::ProcessGroup *pg = nullptr);
+  bool Step(Optimizer &optimizer,
+            const nn::parallel::ProcessGroup *pg = nullptr);
   void Update();
 
   float get_scale() const;

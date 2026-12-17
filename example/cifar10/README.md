@@ -93,7 +93,8 @@ Both C++ (`example/cifar10/models.{h,cc}`) and Python (`example/cifar10/scripts/
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json
 
 # Launch 2-GPU NCCL DDP training on a 2-GPU host (per-rank bs=64 -> global_bs=128;
-# on VFIO/IOMMU cloud VMs without direct PCIe P2P, prefix with NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1)
+# on cross-socket / VFIO cloud VMs, prefix with NCCL_P2P_DIRECT_DISABLE=1 NCCL_IB_DISABLE=1
+# or NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1, auto-probed by run_5090_full_suite.sh)
 ./build/cuda/cifar10 --model=resnet18 --device=cuda --nthread_per_process=2 \
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json \
   --batch_size=64 --epochs=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 --augment=true
@@ -102,7 +103,7 @@ Both C++ (`example/cifar10/models.{h,cc}`) and Python (`example/cifar10/scripts/
 ## 5. PyTorch Numerical Alignment, Weight Export & Kernel Comparison
 
 ```bash
-# Full CPU & CUDA numerical alignment suite vs PyTorch (148 assertions, TF32 disabled)
+# Full CPU & CUDA numerical alignment suite vs PyTorch (164 assertions, TF32 disabled)
 python3 example/cifar10/scripts/export_and_align.py --align --devices cpu cuda
 
 # Export PyTorch weights into standard .safetensors (or native .ckpt / .bin) and evaluate
@@ -116,6 +117,30 @@ INFINITRAIN_CONV2D_ALGO=strided_gemm ./build/cuda/cifar10 --model=resnet18 --dev
 INFINITRAIN_CONV2D_ALGO=gemm         ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
 INFINITRAIN_CONV2D_ALGO=winograd     ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
 
-# Pure device compute benchmark (pre-staged GPU batch matching PyTorch benchmark methodology)
-./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20 --bench_synthetic=true
+# Toggle fused BatchNorm2d + ReLU/ReLU6 kernel (enabled by default: 1)
+INFINITRAIN_FUSE_BN_ACT=0 ./build/cuda/cifar10 --model=mobilenet_v2 --device=cuda --bench_steps=20 --bench_synthetic=true
+
+# Pure device compute benchmark (32x32 CIFAR stem vs 224x224 ImageNet stem, pinned async prefetcher enabled by default)
+./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20 --bench_synthetic=true --prefetch=true
+./build/cuda/cifar10 --model=resnet18 --device=cuda --image_size=224 --cifar_stem_override=0 --bench_steps=20 --bench_synthetic=true
+
+# Steady-state pure-training operator profiling (-DPROFILE_MODE=ON build; skips warmup and eval)
+./build/cuda_prof/cifar10 --model=mobilenet_v2 --device=cuda --dtype=float16 --batch_size=128 \
+  --bench_steps=50 --bench_synthetic=true --profile_prefix=results/prof_mv2_fp16
+
+# PyTorch 20-epoch Apple-to-Apple training baseline
+python3 example/cifar10/scripts/export_and_align.py --config example/cifar10/model_config.json \
+  --data_dir data/cifar10 --train_pytorch --model=mobilenet_v2 --dtype=float16 --epochs=20 --batch_size=128
+```
+
+## 6. Turnkey Full-Suite Reproduction & Summary (`2 × RTX 5090` / Multi-GPU / Single-GPU)
+
+Run the turnkey end-to-end suite script from the repository root to execute CPU/CUDA/PROFILE builds, CTest, 164-item PyTorch alignment, `32x32` & `224x224` benchmarks, 8-stage Waterfall ablation, steady-state operator profiling, 2-GPU NCCL DDP scaling (with automatic `nvidia-nccl-cu12` / `NCCL_P2P_DIRECT_DISABLE=1` probe and `OMP_NUM_THREADS=16` cap), 20-epoch training + resume + PyTorch baselines, and Markdown table aggregation:
+
+```bash
+# Default: CUDA_ARCH=120, EPOCHS=20, OUT_DIR=./results_5090
+bash example/cifar10/scripts/run_5090_full_suite.sh
+
+# Re-generate Markdown summary tables from any results directory
+python3 example/cifar10/scripts/summarize_5090_results.py --results_dir results_5090 --out_md results_5090/summary_5090.md
 ```

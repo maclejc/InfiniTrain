@@ -47,8 +47,13 @@ class CIFAR10Dataset : public infini_train::Dataset {
             std::shared_ptr<infini_train::Tensor>>
   GetBatch(const std::vector<size_t> &logical_indices) const;
 
+  void ReadBatchInto(size_t start_idx, size_t count, float *img_dst,
+                     int64_t *lbl_dst) const;
+
  private:
   void LoadBinFile(const std::string &path, size_t offset_samples);
+  void FillBatchBuffers(const size_t *logical_indices, size_t start_idx,
+                        size_t count, float *img_ptr, int64_t *lbl_ptr) const;
   std::pair<std::shared_ptr<infini_train::Tensor>,
             std::shared_ptr<infini_train::Tensor>>
   BuildBatchInternal(const size_t *logical_indices, size_t start_idx,

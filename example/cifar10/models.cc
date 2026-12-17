@@ -16,6 +16,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/activations.h"
@@ -187,9 +188,9 @@ std::shared_ptr<nn::Sequential> MakeConvBNReLU6(int64_t in_ch, int64_t out_ch,
   std::vector<std::shared_ptr<nn::Module>> layers;
   layers.push_back(std::make_shared<nn::Conv2d>(
       in_ch, out_ch, kernel_size, stride, padding, 1, groups, false, device));
-  layers.push_back(
-      std::make_shared<nn::BatchNorm2d>(out_ch, 1e-5f, 0.1f, device));
-  layers.push_back(std::make_shared<nn::ReLU6>());
+  auto bn = std::make_shared<nn::BatchNorm2d>(out_ch, 1e-5f, 0.1f, device);
+  bn->set_activation(nn::BnActivation::kRelu6);
+  layers.push_back(bn);
   return std::make_shared<nn::Sequential>(std::move(layers));
 }
 
@@ -203,11 +204,11 @@ void FillNormalDeterministic(const std::shared_ptr<Tensor> &w, float mean,
   for (size_t i = 0; i < n; ++i) {
     ptr[i] = dis(gen);
   }
-  Tensor moved = cpu_t->To(w->GetDevice());
-  if (moved.Dtype() != w->Dtype()) {
-    moved = moved.To(w->Dtype());
+  auto moved = std::make_shared<Tensor>(cpu_t->To(w->GetDevice()));
+  if (moved->Dtype() != w->Dtype()) {
+    moved = std::make_shared<Tensor>(moved->To(w->Dtype()));
   }
-  w->CopyFrom(moved);
+  w->CopyFrom(*moved);
 }
 
 void InitVisionWeights(const std::shared_ptr<nn::Module> &root,
@@ -290,8 +291,10 @@ BasicBlock::BasicBlock(int64_t in_channels, int64_t out_channels,
     : CloneableModule(kType) {
   modules_["conv1"] = std::make_shared<nn::Conv2d>(
       in_channels, out_channels, 3, stride, 1, 1, 1, false, device);
-  modules_["bn1"] =
+  auto bn1 =
       std::make_shared<nn::BatchNorm2d>(out_channels, 1e-5f, 0.1f, device);
+  bn1->set_activation(nn::BnActivation::kRelu);
+  modules_["bn1"] = bn1;
   modules_["relu"] = std::make_shared<nn::ReLU>();
   modules_["conv2"] = std::make_shared<nn::Conv2d>(
       out_channels, out_channels, 3, 1, 1, 1, 1, false, device);
@@ -317,7 +320,6 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
 
   auto out = (*modules_["conv1"])({identity});
   out = (*modules_["bn1"])(out);
-  out = (*modules_["relu"])(out);
   out = (*modules_["conv2"])(out);
   out = (*modules_["bn2"])(out);
 
@@ -338,9 +340,10 @@ ResNet18::ResNet18(const ResNetConfig &cfg, Device device)
                                                      1, false, device);
     modules_["maxpool"] = std::make_shared<nn::MaxPool2d>(3, 2, 1);
   }
-  modules_["bn1"] =
+  auto bn1 =
       std::make_shared<nn::BatchNorm2d>(in_channels, 1e-5f, 0.1f, device);
-  modules_["relu"] = std::make_shared<nn::ReLU>();
+  bn1->set_activation(nn::BnActivation::kRelu);
+  modules_["bn1"] = bn1;
 
   for (size_t i = 0; i < cfg.stages.size(); ++i) {
     const auto &st = cfg.stages[i];
@@ -373,7 +376,6 @@ std::vector<std::shared_ptr<Tensor>> ResNet18::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   auto x = (*modules_["conv1"])(input_tensors);
   x = (*modules_["bn1"])(x);
-  x = (*modules_["relu"])(x);
   if (modules_.count("maxpool") > 0) {
     x = (*modules_["maxpool"])(x);
   }
@@ -458,8 +460,14 @@ std::vector<std::shared_ptr<Tensor>> MobileNetV2::Forward(
 
 std::shared_ptr<nn::Module> BuildVisionModel(const std::string &model_name,
                                              const std::string &config_path,
-                                             Device device, uint64_t seed) {
-  const auto cfg = LoadVisionModelConfig(config_path);
+                                             Device device, uint64_t seed,
+                                             int cifar_stem_override) {
+  auto cfg = LoadVisionModelConfig(config_path);
+  if (cifar_stem_override == 0 || cifar_stem_override == 1) {
+    const bool override_val = (cifar_stem_override == 1);
+    cfg.resnet18.cifar_stem = override_val;
+    cfg.mobilenet_v2.cifar_stem = override_val;
+  }
   if (model_name == "resnet18") {
     auto model = std::make_shared<ResNet18>(cfg.resnet18, device);
     InitVisionWeights(model, false, seed);
@@ -544,28 +552,28 @@ void SaveNamedTensorsBin(
     ofs.write(reinterpret_cast<const char *>(&name_len), sizeof(name_len));
     ofs.write(name.data(), name_len);
 
-    Tensor cpu_t = t->To(Device());
-    const auto dt = cpu_t.Dtype();
+    auto cpu_t = std::make_shared<Tensor>(t->To(Device()));
+    const auto dt = cpu_t->Dtype();
     uint8_t dtype_code = 0;
     if (dt == DataType::kFLOAT32) {
       dtype_code = 0;
     } else if (dt == DataType::kINT64) {
       dtype_code = 1;
     } else {
-      cpu_t = cpu_t.To(DataType::kFLOAT32);
+      cpu_t = std::make_shared<Tensor>(cpu_t->To(DataType::kFLOAT32));
       dtype_code = 0;
     }
     ofs.write(reinterpret_cast<const char *>(&dtype_code), sizeof(dtype_code));
 
-    const auto &dims = cpu_t.Dims();
+    const auto &dims = cpu_t->Dims();
     const uint32_t ndim = static_cast<uint32_t>(dims.size());
     ofs.write(reinterpret_cast<const char *>(&ndim), sizeof(ndim));
     if (ndim > 0) {
       ofs.write(reinterpret_cast<const char *>(dims.data()),
                 ndim * sizeof(int64_t));
     }
-    ofs.write(reinterpret_cast<const char *>(cpu_t.DataPtr()),
-              cpu_t.SizeInBytes());
+    ofs.write(reinterpret_cast<const char *>(cpu_t->DataPtr()),
+              cpu_t->SizeInBytes());
   }
   CHECK(ofs.good()) << "Failed writing binary tensor file: " << path;
 }
@@ -590,11 +598,11 @@ void LoadNamedTensorsBin(const std::string &path, nn::Module &model,
     } else {
       CHECK(src_t->Dims() == target->Dims()) << "Shape mismatch for " << key;
     }
-    Tensor moved = src_t->To(target->GetDevice());
-    if (moved.Dtype() != target->Dtype()) {
-      moved = moved.To(target->Dtype());
+    auto moved = std::make_shared<Tensor>(src_t->To(target->GetDevice()));
+    if (moved->Dtype() != target->Dtype()) {
+      moved = std::make_shared<Tensor>(moved->To(target->Dtype()));
     }
-    target->CopyFrom(moved);
+    target->CopyFrom(*moved);
   }
 }
 
@@ -777,11 +785,11 @@ void LoadSafetensors(const std::string &path, nn::Module &model, bool strict) {
     } else {
       CHECK(src_t->Dims() == target->Dims()) << "Shape mismatch for " << key;
     }
-    Tensor moved = src_t->To(target->GetDevice());
-    if (moved.Dtype() != target->Dtype()) {
-      moved = moved.To(target->Dtype());
+    auto moved = std::make_shared<Tensor>(src_t->To(target->GetDevice()));
+    if (moved->Dtype() != target->Dtype()) {
+      moved = std::make_shared<Tensor>(moved->To(target->Dtype()));
     }
-    target->CopyFrom(moved);
+    target->CopyFrom(*moved);
   }
 }
 

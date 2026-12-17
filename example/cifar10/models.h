@@ -107,7 +107,8 @@ class MobileNetV2 : public nn::CloneableModule<MobileNetV2> {
 std::shared_ptr<nn::Module> BuildVisionModel(const std::string &model_name,
                                              const std::string &config_path,
                                              Device device = Device(),
-                                             uint64_t seed = 42);
+                                             uint64_t seed = 42,
+                                             int cifar_stem_override = -1);
 
 void SaveTensorMapBin(
     const std::string &path,

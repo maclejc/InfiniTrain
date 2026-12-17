@@ -4,16 +4,48 @@
 #include <cstddef>
 #include <memory>
 
+#include "infini_train/include/common/cpu/common_cpu.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
 
 namespace infini_train::kernels::cpu {
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
-  for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
-    static_cast<float *>(tensor->DataPtr())[idx] +=
-        rate * static_cast<const float *>(gradient->DataPtr())[idx];
+  const int64_t numel = static_cast<int64_t>(gradient->NumElements());
+  if (gradient->Dtype() == tensor->Dtype()) {
+    core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+        gradient->Dtype(),
+        [=]<typename T>() {
+          const T *grad_ptr = static_cast<const T *>(gradient->DataPtr());
+          T *dst_ptr = static_cast<T *>(tensor->DataPtr());
+          for (int64_t idx = 0; idx < numel; ++idx) {
+            const float cur = common::cpu::Cast<float>(dst_ptr[idx]);
+            const float g = common::cpu::Cast<float>(grad_ptr[idx]);
+            dst_ptr[idx] = common::cpu::Cast<T>(cur + rate * g);
+          }
+        },
+        "CPU AccumulateGrad");
+    return;
+  }
+  auto grad_f32 =
+      gradient->Dtype() == DataType::kFLOAT32
+          ? gradient
+          : std::make_shared<Tensor>(gradient->To(DataType::kFLOAT32));
+  auto dst_f32 = tensor->Dtype() == DataType::kFLOAT32
+                     ? tensor
+                     : std::make_shared<Tensor>(tensor->To(DataType::kFLOAT32));
+  const float *grad_ptr = static_cast<const float *>(grad_f32->DataPtr());
+  float *dst_ptr = static_cast<float *>(dst_f32->DataPtr());
+  for (int64_t idx = 0; idx < numel; ++idx) {
+    dst_ptr[idx] += rate * grad_ptr[idx];
+  }
+  if (tensor->Dtype() != DataType::kFLOAT32) {
+    tensor->CopyFrom(dst_f32->To(tensor->Dtype()));
   }
 }
 
@@ -73,19 +105,26 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 void GradUnscaleAndCheckFinite(const std::shared_ptr<Tensor> &grad,
                                float inv_scale,
                                const std::shared_ptr<Tensor> &found_inf_flag) {
-  float *grad_data = static_cast<float *>(grad->DataPtr());
   int32_t *flag_ptr = static_cast<int32_t *>(found_inf_flag->DataPtr());
   const int64_t numel = static_cast<int64_t>(grad->NumElements());
   int local_inf = 0;
 
+  core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+      grad->Dtype(),
+      [&]<typename T>() {
+        T *grad_data = static_cast<T *>(grad->DataPtr());
 #pragma omp parallel for reduction(| : local_inf) if (numel >= 4096)
-  for (int64_t idx = 0; idx < numel; ++idx) {
-    const float v = grad_data[idx] * inv_scale;
-    grad_data[idx] = v;
-    if (!std::isfinite(v)) {
-      local_inf = 1;
-    }
-  }
+        for (int64_t idx = 0; idx < numel; ++idx) {
+          const float v = common::cpu::Cast<float>(grad_data[idx]) * inv_scale;
+          const T casted = common::cpu::Cast<T>(v);
+          grad_data[idx] = casted;
+          if (!std::isfinite(v) ||
+              !std::isfinite(common::cpu::Cast<float>(casted))) {
+            local_inf = 1;
+          }
+        }
+      },
+      "CPU GradUnscaleAndCheckFinite");
   if (local_inf != 0) {
     *flag_ptr = 1;
   }

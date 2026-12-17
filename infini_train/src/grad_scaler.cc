@@ -10,9 +10,12 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/parallel/comm.h"
+#include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
@@ -41,7 +44,8 @@ std::shared_ptr<Tensor> GradScaler::Scale(
   return loss->Mul(scale_);
 }
 
-void GradScaler::Unscale(Optimizer &optimizer) {
+void GradScaler::Unscale(Optimizer &optimizer,
+                         const nn::parallel::ProcessGroup *pg) {
   if (!enabled_ || unscaled_) {
     return;
   }
@@ -56,6 +60,10 @@ void GradScaler::Unscale(Optimizer &optimizer) {
     }
     if (!found_inf_flag || grad->GetDevice() != flag_device) {
       if (found_inf_flag) {
+        if (pg != nullptr) {
+          nn::parallel::comm::AllReduce(
+              found_inf_flag, nn::parallel::comm::ReduceOpType::kMax, pg);
+        }
         Tensor cpu_flag = found_inf_flag->To(Device());
         if (*static_cast<const int32_t *>(cpu_flag.DataPtr()) != 0) {
           found_inf_ = true;
@@ -66,13 +74,32 @@ void GradScaler::Unscale(Optimizer &optimizer) {
                                                 DataType::kINT32, flag_device);
       found_inf_flag->Fill(0);
     }
-    Dispatcher::Instance().Call<void>(
-        {flag_device.type(), "GradUnscaleAndCheckFinite"}, grad, inv_scale,
-        found_inf_flag);
+    {
+      core::DeviceGuard guard(flag_device);
+      Dispatcher::Instance().Call<void>(
+          {flag_device.type(), "GradUnscaleAndCheckFinite"}, grad, inv_scale,
+          found_inf_flag);
+    }
   }
 
   if (found_inf_flag) {
+    if (pg != nullptr) {
+      nn::parallel::comm::AllReduce(found_inf_flag,
+                                    nn::parallel::comm::ReduceOpType::kMax, pg);
+    }
     Tensor cpu_flag = found_inf_flag->To(Device());
+    if (*static_cast<const int32_t *>(cpu_flag.DataPtr()) != 0) {
+      found_inf_ = true;
+    }
+  } else if (pg != nullptr && !optimizer.NamedParameters().empty()) {
+    const auto fallback_dev =
+        optimizer.NamedParameters().front().second->GetDevice();
+    auto empty_flag = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                               DataType::kINT32, fallback_dev);
+    empty_flag->Fill(0);
+    nn::parallel::comm::AllReduce(empty_flag,
+                                  nn::parallel::comm::ReduceOpType::kMax, pg);
+    Tensor cpu_flag = empty_flag->To(Device());
     if (*static_cast<const int32_t *>(cpu_flag.DataPtr()) != 0) {
       found_inf_ = true;
     }
@@ -80,13 +107,14 @@ void GradScaler::Unscale(Optimizer &optimizer) {
   unscaled_ = true;
 }
 
-bool GradScaler::Step(Optimizer &optimizer) {
+bool GradScaler::Step(Optimizer &optimizer,
+                      const nn::parallel::ProcessGroup *pg) {
   if (!enabled_) {
     optimizer.Step();
     return true;
   }
   if (!unscaled_) {
-    Unscale(optimizer);
+    Unscale(optimizer, pg);
   }
   if (found_inf_) {
     ++found_inf_steps_;

@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
@@ -30,6 +31,7 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
   int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
 
   auto device = tensor->GetDevice();
+  core::DeviceGuard guard(device);
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -44,6 +46,7 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
             static_cast<T *>(tensor->DataPtr()), num_elements);
       },
       "CUDA AccumulateGrad");
+  CUDA_CHECK(cudaGetLastError());
 }
 
 template <typename T>
@@ -88,6 +91,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
 
   auto device = grad->GetDevice();
+  core::DeviceGuard guard(device);
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -106,6 +110,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
             bias_correction_v);
       },
       "CUDA AdamAccumulateGrad");
+  CUDA_CHECK(cudaGetLastError());
 }
 template <typename T>
 __global__ void SGDAccumulateGradKernel(const T *__restrict__ grad_data,
@@ -144,6 +149,7 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
 
   auto device = grad->GetDevice();
+  core::DeviceGuard guard(device);
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -162,6 +168,7 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
             nesterov, t);
       },
       "CUDA SGDAccumulateGrad");
+  CUDA_CHECK(cudaGetLastError());
 }
 
 template <typename T>
@@ -192,6 +199,7 @@ void GradUnscaleAndCheckFinite(const std::shared_ptr<Tensor> &grad,
       (num_elements + kThreadsPerBlock - 1) / kThreadsPerBlock);
 
   auto device = grad->GetDevice();
+  core::DeviceGuard guard(device);
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -207,6 +215,7 @@ void GradUnscaleAndCheckFinite(const std::shared_ptr<Tensor> &grad,
             static_cast<int32_t *>(found_inf_flag->DataPtr()));
       },
       "CUDA GradUnscaleAndCheckFinite");
+  CUDA_CHECK(cudaGetLastError());
 }
 }  // namespace infini_train::kernels::cuda
 

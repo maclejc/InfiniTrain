@@ -4,8 +4,6 @@
 
 #include "glog/logging.h"
 
-#include "infini_train/include/autocast.h"
-#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -13,12 +11,15 @@
 namespace infini_train::autograd {
 
 Conv2d::Conv2d(std::array<int64_t, 2> stride, std::array<int64_t, 2> padding,
-               std::array<int64_t, 2> dilation, int64_t groups)
+               std::array<int64_t, 2> dilation, int64_t groups,
+               DataType orig_input_dtype, DataType orig_weight_dtype)
     : Function(kType),
       stride_(stride),
       padding_(padding),
       dilation_(dilation),
-      groups_(groups) {}
+      groups_(groups),
+      orig_input_dtype_(orig_input_dtype),
+      orig_weight_dtype_(orig_weight_dtype) {}
 
 std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -64,17 +65,14 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
               {device, "Conv2dBackward"}, input, weight, grad_output, stride_,
               padding_, dilation_, groups_, has_bias_);
 
-  if (ctx_.forward_autocast_context().enabled) {
-    if (grad_input && grad_input->Dtype() != DataType::kFLOAT32) {
-      grad_input = std::make_shared<Tensor>(grad_input->To(DataType::kFLOAT32));
-    }
-    if (grad_weight && grad_weight->Dtype() != DataType::kFLOAT32) {
-      grad_weight =
-          std::make_shared<Tensor>(grad_weight->To(DataType::kFLOAT32));
-    }
-    if (grad_bias && grad_bias->Dtype() != DataType::kFLOAT32) {
-      grad_bias = std::make_shared<Tensor>(grad_bias->To(DataType::kFLOAT32));
-    }
+  if (grad_input && grad_input->Dtype() != orig_input_dtype_) {
+    grad_input = std::make_shared<Tensor>(grad_input->To(orig_input_dtype_));
+  }
+  if (grad_weight && grad_weight->Dtype() != orig_weight_dtype_) {
+    grad_weight = std::make_shared<Tensor>(grad_weight->To(orig_weight_dtype_));
+  }
+  if (grad_bias && grad_bias->Dtype() != orig_weight_dtype_) {
+    grad_bias = std::make_shared<Tensor>(grad_bias->To(orig_weight_dtype_));
   }
 
   if (has_bias_) {

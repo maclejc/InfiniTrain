@@ -174,26 +174,14 @@ CIFAR10Dataset::operator[](size_t idx) const {
   return {img, label};
 }
 
-std::pair<std::shared_ptr<infini_train::Tensor>,
-          std::shared_ptr<infini_train::Tensor>>
-CIFAR10Dataset::BuildBatchInternal(const size_t *logical_indices,
-                                   size_t start_idx, size_t count,
-                                   bool flat_2d) const {
+void CIFAR10Dataset::FillBatchBuffers(const size_t *logical_indices,
+                                      size_t start_idx, size_t count,
+                                      float *img_ptr, int64_t *lbl_ptr) const {
+  if (count == 0) {
+    return;
+  }
   const int64_t n = static_cast<int64_t>(count);
   constexpr int64_t kPlane = kChannels * kHeight * kWidth;
-  const std::vector<int64_t> img_dims =
-      flat_2d ? std::vector<int64_t>{n, kPlane}
-              : std::vector<int64_t>{n, kChannels, kHeight, kWidth};
-  const std::vector<int64_t> lbl_dims =
-      flat_2d ? std::vector<int64_t>{n, 1} : std::vector<int64_t>{n};
-
-  auto imgs = std::make_shared<infini_train::Tensor>(
-      img_dims, infini_train::DataType::kFLOAT32, infini_train::Device());
-  auto labels = std::make_shared<infini_train::Tensor>(
-      lbl_dims, infini_train::DataType::kINT64, infini_train::Device());
-  if (count == 0) {
-    return {imgs, labels};
-  }
 
   std::vector<uint8_t> crop_tops;
   std::vector<uint8_t> crop_lefts;
@@ -212,8 +200,6 @@ CIFAR10Dataset::BuildBatchInternal(const size_t *logical_indices,
     }
   }
 
-  float *img_ptr = static_cast<float *>(imgs->DataPtr());
-  int64_t *lbl_ptr = static_cast<int64_t *>(labels->DataPtr());
   constexpr int kPad = 4;
   constexpr size_t kImageBytes =
       static_cast<size_t>(kChannels * kHeight * kWidth);
@@ -275,8 +261,35 @@ CIFAR10Dataset::BuildBatchInternal(const size_t *logical_indices,
       }
     }
   }
+}
 
+std::pair<std::shared_ptr<infini_train::Tensor>,
+          std::shared_ptr<infini_train::Tensor>>
+CIFAR10Dataset::BuildBatchInternal(const size_t *logical_indices,
+                                   size_t start_idx, size_t count,
+                                   bool flat_2d) const {
+  const int64_t n = static_cast<int64_t>(count);
+  constexpr int64_t kPlane = kChannels * kHeight * kWidth;
+  const std::vector<int64_t> img_dims =
+      flat_2d ? std::vector<int64_t>{n, kPlane}
+              : std::vector<int64_t>{n, kChannels, kHeight, kWidth};
+  const std::vector<int64_t> lbl_dims =
+      flat_2d ? std::vector<int64_t>{n, 1} : std::vector<int64_t>{n};
+
+  auto imgs = std::make_shared<infini_train::Tensor>(
+      img_dims, infini_train::DataType::kFLOAT32, infini_train::Device());
+  auto labels = std::make_shared<infini_train::Tensor>(
+      lbl_dims, infini_train::DataType::kINT64, infini_train::Device());
+  FillBatchBuffers(logical_indices, start_idx, count,
+                   static_cast<float *>(imgs->DataPtr()),
+                   static_cast<int64_t *>(labels->DataPtr()));
   return {imgs, labels};
+}
+
+void CIFAR10Dataset::ReadBatchInto(size_t start_idx, size_t count,
+                                   float *img_dst, int64_t *lbl_dst) const {
+  CHECK_LE(start_idx + count, order_.size());
+  FillBatchBuffers(nullptr, start_idx, count, img_dst, lbl_dst);
 }
 
 std::pair<std::shared_ptr<infini_train::Tensor>,

@@ -19,19 +19,39 @@
 namespace infini_train::kernels::cpu {
 namespace {
 
-std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input_arg,
                                      std::function<float(float)> unary_fn) {
+  const DataType orig_dtype = input_arg->Dtype();
+  const bool is_low_prec =
+      (orig_dtype == DataType::kFLOAT16 || orig_dtype == DataType::kBFLOAT16);
+  auto input = is_low_prec
+                   ? std::make_shared<Tensor>(input_arg->To(DataType::kFLOAT32))
+                   : input_arg;
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
   for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
     static_cast<float *>(output->DataPtr())[idx] =
         unary_fn(static_cast<float *>(input->DataPtr())[idx]);
   }
+  if (is_low_prec) {
+    return std::make_shared<Tensor>(output->To(orig_dtype));
+  }
   return output;
 }
 
 std::shared_ptr<Tensor> UnaryBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
+    const std::shared_ptr<Tensor> &grad_output_arg,
+    const std::shared_ptr<Tensor> &a_arg,
+    std::function<float(float)> unary_fn) {
+  const DataType grad_dtype = grad_output_arg->Dtype();
+  const DataType a_dtype = a_arg ? a_arg->Dtype() : grad_dtype;
+  const DataType promoted_type = PromoteDataTypes(grad_dtype, a_dtype);
+  auto grad_output =
+      grad_dtype == DataType::kFLOAT32
+          ? grad_output_arg
+          : std::make_shared<Tensor>(grad_output_arg->To(DataType::kFLOAT32));
+  auto a = (a_arg && a_arg->Dtype() != DataType::kFLOAT32)
+               ? std::make_shared<Tensor>(a_arg->To(DataType::kFLOAT32))
+               : a_arg;
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
   for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
@@ -39,16 +59,33 @@ std::shared_ptr<Tensor> UnaryBackward(
     const float grad = static_cast<float *>(grad_output->DataPtr())[idx];
     static_cast<float *>(grad_input->DataPtr())[idx] = grad * unary_fn(x);
   }
+  if (promoted_type == DataType::kFLOAT16 ||
+      promoted_type == DataType::kBFLOAT16) {
+    return std::make_shared<Tensor>(grad_input->To(promoted_type));
+  }
   return grad_input;
 }
 
 std::shared_ptr<Tensor> BinaryForward(
-    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
+    const std::shared_ptr<Tensor> &a_arg, const std::shared_ptr<Tensor> &b_arg,
     std::function<float(float, float)> binary_fn) {
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
-  CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
+  const DataType a_dtype = a_arg->Dtype();
+  const DataType b_dtype = b_arg->Dtype();
+  const DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
+  const bool has_low_prec =
+      (a_dtype == DataType::kFLOAT16 || a_dtype == DataType::kBFLOAT16 ||
+       b_dtype == DataType::kFLOAT16 || b_dtype == DataType::kBFLOAT16);
+  if (!has_low_prec) {
+    CHECK(a_dtype == b_dtype);
+  }
+  CHECK(a_arg->NumElements() >= b_arg->NumElements() &&
+        a_arg->NumElements() % b_arg->NumElements() == 0);
+  auto a = (a_dtype != DataType::kFLOAT32 && has_low_prec)
+               ? std::make_shared<Tensor>(a_arg->To(DataType::kFLOAT32))
+               : a_arg;
+  auto b = (b_dtype != DataType::kFLOAT32 && has_low_prec)
+               ? std::make_shared<Tensor>(b_arg->To(DataType::kFLOAT32))
+               : b_arg;
   auto out_dims = a->Dims();
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
   int64_t num_elements = output->NumElements();
@@ -75,18 +112,35 @@ std::shared_ptr<Tensor> BinaryForward(
     out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
   }
 
+  if (promoted_type == DataType::kFLOAT16 ||
+      promoted_type == DataType::kBFLOAT16) {
+    return std::make_shared<Tensor>(output->To(promoted_type));
+  }
   return output;
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
+    const std::shared_ptr<Tensor> &grad_output_arg,
+    const std::shared_ptr<Tensor> &a_arg, const std::shared_ptr<Tensor> &b_arg,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
     std::function<float(float, float)> fn_a,
     std::function<float(float, float)> fn_b) {
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
   CHECK(a_dims.size() >= b_dims.size());
+
+  const DataType grad_dtype = grad_output_arg->Dtype();
+  const DataType a_dtype = a_arg ? a_arg->Dtype() : grad_dtype;
+  const DataType b_dtype = b_arg ? b_arg->Dtype() : grad_dtype;
+  const DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
+  auto grad_output =
+      grad_dtype == DataType::kFLOAT32
+          ? grad_output_arg
+          : std::make_shared<Tensor>(grad_output_arg->To(DataType::kFLOAT32));
+  auto a = (a_arg && a_arg->Dtype() != DataType::kFLOAT32)
+               ? std::make_shared<Tensor>(a_arg->To(DataType::kFLOAT32))
+               : a_arg;
+  auto b = (b_arg && b_arg->Dtype() != DataType::kFLOAT32)
+               ? std::make_shared<Tensor>(b_arg->To(DataType::kFLOAT32))
+               : b_arg;
 
   const int64_t a_num_elements = std::accumulate(
       a_dims.begin(), a_dims.end(), 1LL, std::multiplies<int64_t>());
@@ -128,6 +182,11 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
 
     static_cast<float *>(grad_a->DataPtr())[idx] = grad * fn_a(x, y);
     static_cast<float *>(grad_b->DataPtr())[b_offset] += grad * fn_b(x, y);
+  }
+  if (promoted_type == DataType::kFLOAT16 ||
+      promoted_type == DataType::kBFLOAT16) {
+    return {std::make_shared<Tensor>(grad_a->To(promoted_type)),
+            std::make_shared<Tensor>(grad_b->To(promoted_type))};
   }
   return {grad_a, grad_b};
 }

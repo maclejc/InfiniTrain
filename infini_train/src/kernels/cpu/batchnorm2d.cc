@@ -7,24 +7,56 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/cpu/common_cpu.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
+
 namespace infini_train::kernels::cpu {
+namespace {
+
+template <typename T>
+inline float QuantizeToInputFloat(float val) {
+  return common::cpu::Cast<float>(common::cpu::Cast<T>(val));
+}
+
+}  // namespace
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
-                   const std::shared_ptr<Tensor> &weight,
-                   const std::shared_ptr<Tensor> &bias,
+BatchNorm2dForward(const std::shared_ptr<Tensor> &input_arg,
+                   const std::shared_ptr<Tensor> &weight_arg,
+                   const std::shared_ptr<Tensor> &bias_arg,
                    const std::shared_ptr<Tensor> &running_mean,
                    const std::shared_ptr<Tensor> &running_var,
                    const std::shared_ptr<Tensor> &num_batches_tracked,
-                   bool training, float eps, float momentum) {
-  CHECK_EQ(static_cast<int>(input->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
+                   bool training, float eps, float momentum, int activation) {
+  const DataType orig_dtype = input_arg->Dtype();
+  auto input =
+      orig_dtype == DataType::kFLOAT32
+          ? input_arg
+          : std::make_shared<Tensor>(input_arg->To(DataType::kFLOAT32));
+  std::shared_ptr<Tensor> weight = weight_arg;
+  if (weight && weight->Dtype() != DataType::kFLOAT32) {
+    weight = std::make_shared<Tensor>(weight->To(DataType::kFLOAT32));
+  }
+  std::shared_ptr<Tensor> bias = bias_arg;
+  if (bias && bias->Dtype() != DataType::kFLOAT32) {
+    bias = std::make_shared<Tensor>(bias->To(DataType::kFLOAT32));
+  }
+  std::shared_ptr<Tensor> rm_fp32 = running_mean;
+  if (rm_fp32 && rm_fp32->Dtype() != DataType::kFLOAT32) {
+    rm_fp32 = std::make_shared<Tensor>(rm_fp32->To(DataType::kFLOAT32));
+  }
+  std::shared_ptr<Tensor> rv_fp32 = running_var;
+  if (rv_fp32 && rv_fp32->Dtype() != DataType::kFLOAT32) {
+    rv_fp32 = std::make_shared<Tensor>(rv_fp32->To(DataType::kFLOAT32));
+  }
+
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4) << "BatchNorm2d expects 4D NCHW input";
   const int64_t N = dims[0];
@@ -33,10 +65,14 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
   const int64_t W = dims[3];
   const int64_t HW = H * W;
   const int64_t M = N * HW;
-  CHECK_EQ(weight->Dims().size(), 1);
-  CHECK_EQ(weight->Dims()[0], C);
-  CHECK_EQ(bias->Dims().size(), 1);
-  CHECK_EQ(bias->Dims()[0], C);
+  if (weight) {
+    CHECK_EQ(weight->Dims().size(), 1);
+    CHECK_EQ(weight->Dims()[0], C);
+  }
+  if (bias) {
+    CHECK_EQ(bias->Dims().size(), 1);
+    CHECK_EQ(bias->Dims()[0], C);
+  }
 
   auto output = std::make_shared<Tensor>(dims, DataType::kFLOAT32);
   auto save_mean =
@@ -45,10 +81,12 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
       std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
 
   const float *x_ptr = static_cast<const float *>(input->DataPtr());
-  const float *w_ptr = static_cast<const float *>(weight->DataPtr());
-  const float *b_ptr = static_cast<const float *>(bias->DataPtr());
-  float *rm_ptr = static_cast<float *>(running_mean->DataPtr());
-  float *rv_ptr = static_cast<float *>(running_var->DataPtr());
+  const float *w_ptr =
+      weight ? static_cast<const float *>(weight->DataPtr()) : nullptr;
+  const float *b_ptr =
+      bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
+  float *rm_ptr = rm_fp32 ? static_cast<float *>(rm_fp32->DataPtr()) : nullptr;
+  float *rv_ptr = rv_fp32 ? static_cast<float *>(rv_fp32->DataPtr()) : nullptr;
   float *y_ptr = static_cast<float *>(output->DataPtr());
   float *sm_ptr = static_cast<float *>(save_mean->DataPtr());
   float *si_ptr = static_cast<float *>(save_invstd->DataPtr());
@@ -82,14 +120,18 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
       }
       var_val = sq_sum / static_cast<double>(M);
 
-      const double unbiased_var =
-          M > 1 ? sq_sum / static_cast<double>(M - 1) : var_val;
-      const double mom = static_cast<double>(momentum);
-      rm_ptr[c] = static_cast<float>(
-          (1.0 - mom) * static_cast<double>(rm_ptr[c]) + mom * mean_val);
-      rv_ptr[c] = static_cast<float>(
-          (1.0 - mom) * static_cast<double>(rv_ptr[c]) + mom * unbiased_var);
+      if (rm_ptr != nullptr && rv_ptr != nullptr) {
+        const double unbiased_var =
+            M > 1 ? sq_sum / static_cast<double>(M - 1) : var_val;
+        const double mom = static_cast<double>(momentum);
+        rm_ptr[c] = static_cast<float>(
+            (1.0 - mom) * static_cast<double>(rm_ptr[c]) + mom * mean_val);
+        rv_ptr[c] = static_cast<float>(
+            (1.0 - mom) * static_cast<double>(rv_ptr[c]) + mom * unbiased_var);
+      }
     } else {
+      CHECK(rm_ptr != nullptr && rv_ptr != nullptr)
+          << "Eval BatchNorm2d requires running_mean and running_var";
       mean_val = static_cast<double>(rm_ptr[c]);
       var_val = static_cast<double>(rv_ptr[c]);
     }
@@ -98,33 +140,68 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
     sm_ptr[c] = static_cast<float>(mean_val);
     si_ptr[c] = static_cast<float>(invstd);
 
-    const float gamma = w_ptr[c];
-    const float beta = b_ptr[c];
+    const float gamma = w_ptr ? w_ptr[c] : 1.0f;
+    const float beta = b_ptr ? b_ptr[c] : 0.0f;
     const float mean_f = static_cast<float>(mean_val);
     const float invstd_f = static_cast<float>(invstd);
+    const float scale = gamma * invstd_f;
+    const float shift = beta - mean_f * scale;
 
     for (int64_t n = 0; n < N; ++n) {
       const float *x_nc = x_ptr + (n * C + c) * HW;
       float *y_nc = y_ptr + (n * C + c) * HW;
       for (int64_t hw = 0; hw < HW; ++hw) {
-        const float x_hat = (x_nc[hw] - mean_f) * invstd_f;
-        y_nc[hw] = gamma * x_hat + beta;
+        float val = x_nc[hw] * scale + shift;
+        if (activation == 1) {
+          val = val > 0.0f ? val : 0.0f;
+        } else if (activation == 2) {
+          val = val <= 0.0f ? 0.0f : (val >= 6.0f ? 6.0f : val);
+        }
+        y_nc[hw] = val;
       }
     }
   }
 
+  if (training && running_mean && running_mean->Dtype() != DataType::kFLOAT32) {
+    running_mean->CopyFrom(rm_fp32->To(running_mean->Dtype()));
+  }
+  if (training && running_var && running_var->Dtype() != DataType::kFLOAT32) {
+    running_var->CopyFrom(rv_fp32->To(running_var->Dtype()));
+  }
+
+  if (orig_dtype != DataType::kFLOAT32) {
+    output = std::make_shared<Tensor>(output->To(orig_dtype));
+  }
   return {output, save_mean, save_invstd};
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
-                    const std::shared_ptr<Tensor> &weight,
+BatchNorm2dBackward(const std::shared_ptr<Tensor> &input_arg,
+                    const std::shared_ptr<Tensor> &weight_arg,
+                    const std::shared_ptr<Tensor> &bias_arg,
                     const std::shared_ptr<Tensor> &save_mean,
                     const std::shared_ptr<Tensor> &save_invstd,
-                    const std::shared_ptr<Tensor> &grad_output, bool training) {
-  CHECK_EQ(static_cast<int>(input->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
+                    const std::shared_ptr<Tensor> &grad_output_arg,
+                    bool training, int activation, bool affine) {
+  const DataType orig_dtype = input_arg->Dtype();
+  auto input =
+      orig_dtype == DataType::kFLOAT32
+          ? input_arg
+          : std::make_shared<Tensor>(input_arg->To(DataType::kFLOAT32));
+  auto grad_output =
+      grad_output_arg->Dtype() == DataType::kFLOAT32
+          ? grad_output_arg
+          : std::make_shared<Tensor>(grad_output_arg->To(DataType::kFLOAT32));
+  std::shared_ptr<Tensor> weight = weight_arg;
+  if (weight && weight->Dtype() != DataType::kFLOAT32) {
+    weight = std::make_shared<Tensor>(weight->To(DataType::kFLOAT32));
+  }
+  std::shared_ptr<Tensor> bias = bias_arg;
+  if (bias && bias->Dtype() != DataType::kFLOAT32) {
+    bias = std::make_shared<Tensor>(bias->To(DataType::kFLOAT32));
+  }
+
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   const int64_t N = dims[0];
@@ -141,7 +218,10 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
       std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
 
   const float *x_ptr = static_cast<const float *>(input->DataPtr());
-  const float *w_ptr = static_cast<const float *>(weight->DataPtr());
+  const float *w_ptr =
+      weight ? static_cast<const float *>(weight->DataPtr()) : nullptr;
+  const float *b_ptr =
+      bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
   const float *sm_ptr = static_cast<const float *>(save_mean->DataPtr());
   const float *si_ptr = static_cast<const float *>(save_invstd->DataPtr());
   const float *dy_ptr = static_cast<const float *>(grad_output->DataPtr());
@@ -149,11 +229,31 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
   float *dw_ptr = static_cast<float *>(grad_weight->DataPtr());
   float *db_ptr = static_cast<float *>(grad_bias->DataPtr());
 
+  auto mask_dy = [&](float x_val, float dy_val, float scale,
+                     float shift) -> float {
+    if (activation == 0) {
+      return dy_val;
+    }
+    float z = x_val * scale + shift;
+    if (orig_dtype != DataType::kFLOAT32) {
+      core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+          orig_dtype, [&]<typename T>() { z = QuantizeToInputFloat<T>(z); },
+          "CPU BatchNorm2dMaskQuantize");
+    }
+    if (activation == 1) {
+      return z > 0.0f ? dy_val : 0.0f;
+    }
+    return (z > 0.0f && z < 6.0f) ? dy_val : 0.0f;
+  };
+
 #pragma omp parallel for if (C >= 16)
   for (int64_t c = 0; c < C; ++c) {
     const double mean_c = static_cast<double>(sm_ptr[c]);
     const double invstd_c = static_cast<double>(si_ptr[c]);
-    const double gamma_c = static_cast<double>(w_ptr[c]);
+    const double gamma_c = w_ptr ? static_cast<double>(w_ptr[c]) : 1.0;
+    const double beta_c = b_ptr ? static_cast<double>(b_ptr[c]) : 0.0;
+    const float scale_f = static_cast<float>(gamma_c * invstd_c);
+    const float shift_f = static_cast<float>(beta_c - mean_c * scale_f);
 
     double d_beta = 0.0;
     double d_gamma = 0.0;
@@ -161,7 +261,8 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
       const float *x_nc = x_ptr + (n * C + c) * HW;
       const float *dy_nc = dy_ptr + (n * C + c) * HW;
       for (int64_t hw = 0; hw < HW; ++hw) {
-        const double dy = static_cast<double>(dy_nc[hw]);
+        const double dy =
+            static_cast<double>(mask_dy(x_nc[hw], dy_nc[hw], scale_f, shift_f));
         const double x_hat =
             (static_cast<double>(x_nc[hw]) - mean_c) * invstd_c;
         d_beta += dy;
@@ -178,7 +279,8 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
         const float *dy_nc = dy_ptr + (n * C + c) * HW;
         float *dx_nc = dx_ptr + (n * C + c) * HW;
         for (int64_t hw = 0; hw < HW; ++hw) {
-          const double dy = static_cast<double>(dy_nc[hw]);
+          const double dy = static_cast<double>(
+              mask_dy(x_nc[hw], dy_nc[hw], scale_f, shift_f));
           const double x_hat =
               (static_cast<double>(x_nc[hw]) - mean_c) * invstd_c;
           dx_nc[hw] = static_cast<float>(
@@ -188,16 +290,22 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
     } else {
       const float scale = static_cast<float>(gamma_c * invstd_c);
       for (int64_t n = 0; n < N; ++n) {
+        const float *x_nc = x_ptr + (n * C + c) * HW;
         const float *dy_nc = dy_ptr + (n * C + c) * HW;
         float *dx_nc = dx_ptr + (n * C + c) * HW;
         for (int64_t hw = 0; hw < HW; ++hw) {
-          dx_nc[hw] = dy_nc[hw] * scale;
+          const float dy = mask_dy(x_nc[hw], dy_nc[hw], scale_f, shift_f);
+          dx_nc[hw] = dy * scale;
         }
       }
     }
   }
 
-  return {grad_input, grad_weight, grad_bias};
+  if (orig_dtype != DataType::kFLOAT32) {
+    grad_input = std::make_shared<Tensor>(grad_input->To(orig_dtype));
+  }
+  return {grad_input, affine ? grad_weight : nullptr,
+          affine ? grad_bias : nullptr};
 }
 
 }  // namespace infini_train::kernels::cpu

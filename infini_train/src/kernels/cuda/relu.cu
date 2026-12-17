@@ -20,90 +20,177 @@ inline bool IsAligned16(const void *ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 0xFu) == 0;
 }
 
-__global__ void ReLUForwardFloat4Kernel(const float *__restrict__ input,
-                                        float *__restrict__ output,
-                                        size_t numel) {
-  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t vec_n = numel / 4;
-  if (idx < vec_n) {
-    const float4 v = reinterpret_cast<const float4 *>(input)[idx];
-    float4 out;
-    out.x = v.x > 0.0f ? v.x : 0.0f;
-    out.y = v.y > 0.0f ? v.y : 0.0f;
-    out.z = v.z > 0.0f ? v.z : 0.0f;
-    out.w = v.w > 0.0f ? v.w : 0.0f;
-    reinterpret_cast<float4 *>(output)[idx] = out;
+template <typename T>
+struct Vec128Traits;
+
+template <>
+struct Vec128Traits<float> {
+  static constexpr int kElems = 4;
+  __device__ __forceinline__ static void Load(const float *ptr, size_t vec_idx,
+                                              float (&out)[4]) {
+    const float4 v = reinterpret_cast<const float4 *>(ptr)[vec_idx];
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
   }
-  const size_t tail = vec_n * 4 + idx;
-  if (idx < 4 && tail < numel) {
-    const float x = input[tail];
-    output[tail] = x > 0.0f ? x : 0.0f;
+  __device__ __forceinline__ static void Store(float *ptr, size_t vec_idx,
+                                               const float (&in)[4]) {
+    float4 v{in[0], in[1], in[2], in[3]};
+    reinterpret_cast<float4 *>(ptr)[vec_idx] = v;
+  }
+};
+
+template <>
+struct Vec128Traits<__half> {
+  static constexpr int kElems = 8;
+  __device__ __forceinline__ static void Load(const __half *ptr, size_t vec_idx,
+                                              float (&out)[8]) {
+    const uint4 raw = reinterpret_cast<const uint4 *>(ptr)[vec_idx];
+    const __half2 *h2 = reinterpret_cast<const __half2 *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f2 = __half22float2(h2[i]);
+      out[2 * i] = f2.x;
+      out[2 * i + 1] = f2.y;
+    }
+  }
+  __device__ __forceinline__ static void Store(__half *ptr, size_t vec_idx,
+                                               const float (&in)[8]) {
+    uint4 raw;
+    __half2 *h2 = reinterpret_cast<__half2 *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      h2[i] = __floats2half2_rn(in[2 * i], in[2 * i + 1]);
+    }
+    reinterpret_cast<uint4 *>(ptr)[vec_idx] = raw;
+  }
+};
+
+template <>
+struct Vec128Traits<__nv_bfloat16> {
+  static constexpr int kElems = 8;
+  __device__ __forceinline__ static void Load(const __nv_bfloat16 *ptr,
+                                              size_t vec_idx, float (&out)[8]) {
+    const uint4 raw = reinterpret_cast<const uint4 *>(ptr)[vec_idx];
+    const __nv_bfloat162 *b2 = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f2 = __bfloat1622float2(b2[i]);
+      out[2 * i] = f2.x;
+      out[2 * i + 1] = f2.y;
+    }
+  }
+  __device__ __forceinline__ static void Store(__nv_bfloat16 *ptr,
+                                               size_t vec_idx,
+                                               const float (&in)[8]) {
+    uint4 raw;
+    __nv_bfloat162 *b2 = reinterpret_cast<__nv_bfloat162 *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      b2[i] = __floats2bfloat162_rn(in[2 * i], in[2 * i + 1]);
+    }
+    reinterpret_cast<uint4 *>(ptr)[vec_idx] = raw;
+  }
+};
+
+template <typename T>
+__global__ void ReLUForwardVec128Kernel(const T *__restrict__ input,
+                                        T *__restrict__ output, size_t numel) {
+  constexpr int kVec = Vec128Traits<T>::kElems;
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t vec_n = numel / kVec;
+  if (idx < vec_n) {
+    float v[kVec];
+    Vec128Traits<T>::Load(input, idx, v);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      v[i] = v[i] > 0.0f ? v[i] : 0.0f;
+    }
+    Vec128Traits<T>::Store(output, idx, v);
+  }
+  const size_t tail = vec_n * kVec + idx;
+  if (idx < static_cast<size_t>(kVec) && tail < numel) {
+    const float x = common::cuda::Cast<float>(input[tail]);
+    output[tail] = common::cuda::Cast<T>(x > 0.0f ? x : 0.0f);
   }
 }
 
-__global__ void ReLUBackwardFloat4Kernel(const float *__restrict__ saved,
-                                         const float *__restrict__ grad_output,
-                                         float *__restrict__ grad_input,
+template <typename T>
+__global__ void ReLUBackwardVec128Kernel(const T *__restrict__ saved,
+                                         const T *__restrict__ grad_output,
+                                         T *__restrict__ grad_input,
                                          size_t numel) {
+  constexpr int kVec = Vec128Traits<T>::kElems;
   const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t vec_n = numel / 4;
+  const size_t vec_n = numel / kVec;
   if (idx < vec_n) {
-    const float4 v = reinterpret_cast<const float4 *>(saved)[idx];
-    const float4 dy = reinterpret_cast<const float4 *>(grad_output)[idx];
-    float4 dx;
-    dx.x = v.x > 0.0f ? dy.x : 0.0f;
-    dx.y = v.y > 0.0f ? dy.y : 0.0f;
-    dx.z = v.z > 0.0f ? dy.z : 0.0f;
-    dx.w = v.w > 0.0f ? dy.w : 0.0f;
-    reinterpret_cast<float4 *>(grad_input)[idx] = dx;
+    float v[kVec];
+    float dy[kVec];
+    Vec128Traits<T>::Load(saved, idx, v);
+    Vec128Traits<T>::Load(grad_output, idx, dy);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      dy[i] = v[i] > 0.0f ? dy[i] : 0.0f;
+    }
+    Vec128Traits<T>::Store(grad_input, idx, dy);
   }
-  const size_t tail = vec_n * 4 + idx;
-  if (idx < 4 && tail < numel) {
-    grad_input[tail] = saved[tail] > 0.0f ? grad_output[tail] : 0.0f;
+  const size_t tail = vec_n * kVec + idx;
+  if (idx < static_cast<size_t>(kVec) && tail < numel) {
+    const float x = common::cuda::Cast<float>(saved[tail]);
+    const float dy = common::cuda::Cast<float>(grad_output[tail]);
+    grad_input[tail] = common::cuda::Cast<T>(x > 0.0f ? dy : 0.0f);
   }
 }
 
-__global__ void ReLU6ForwardFloat4Kernel(const float *__restrict__ input,
-                                         float *__restrict__ output,
-                                         size_t numel) {
+template <typename T>
+__global__ void ReLU6ForwardVec128Kernel(const T *__restrict__ input,
+                                         T *__restrict__ output, size_t numel) {
+  constexpr int kVec = Vec128Traits<T>::kElems;
   const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t vec_n = numel / 4;
+  const size_t vec_n = numel / kVec;
   if (idx < vec_n) {
-    const float4 v = reinterpret_cast<const float4 *>(input)[idx];
-    float4 out;
-    out.x = v.x <= 0.0f ? 0.0f : (v.x >= 6.0f ? 6.0f : v.x);
-    out.y = v.y <= 0.0f ? 0.0f : (v.y >= 6.0f ? 6.0f : v.y);
-    out.z = v.z <= 0.0f ? 0.0f : (v.z >= 6.0f ? 6.0f : v.z);
-    out.w = v.w <= 0.0f ? 0.0f : (v.w >= 6.0f ? 6.0f : v.w);
-    reinterpret_cast<float4 *>(output)[idx] = out;
+    float v[kVec];
+    Vec128Traits<T>::Load(input, idx, v);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      v[i] = v[i] <= 0.0f ? 0.0f : (v[i] >= 6.0f ? 6.0f : v[i]);
+    }
+    Vec128Traits<T>::Store(output, idx, v);
   }
-  const size_t tail = vec_n * 4 + idx;
-  if (idx < 4 && tail < numel) {
-    const float x = input[tail];
-    output[tail] = x <= 0.0f ? 0.0f : (x >= 6.0f ? 6.0f : x);
+  const size_t tail = vec_n * kVec + idx;
+  if (idx < static_cast<size_t>(kVec) && tail < numel) {
+    const float x = common::cuda::Cast<float>(input[tail]);
+    output[tail] =
+        common::cuda::Cast<T>(x <= 0.0f ? 0.0f : (x >= 6.0f ? 6.0f : x));
   }
 }
 
-__global__ void ReLU6BackwardFloat4Kernel(const float *__restrict__ saved,
-                                          const float *__restrict__ grad_output,
-                                          float *__restrict__ grad_input,
+template <typename T>
+__global__ void ReLU6BackwardVec128Kernel(const T *__restrict__ saved,
+                                          const T *__restrict__ grad_output,
+                                          T *__restrict__ grad_input,
                                           size_t numel) {
+  constexpr int kVec = Vec128Traits<T>::kElems;
   const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t vec_n = numel / 4;
+  const size_t vec_n = numel / kVec;
   if (idx < vec_n) {
-    const float4 v = reinterpret_cast<const float4 *>(saved)[idx];
-    const float4 dy = reinterpret_cast<const float4 *>(grad_output)[idx];
-    float4 dx;
-    dx.x = (v.x > 0.0f && v.x < 6.0f) ? dy.x : 0.0f;
-    dx.y = (v.y > 0.0f && v.y < 6.0f) ? dy.y : 0.0f;
-    dx.z = (v.z > 0.0f && v.z < 6.0f) ? dy.z : 0.0f;
-    dx.w = (v.w > 0.0f && v.w < 6.0f) ? dy.w : 0.0f;
-    reinterpret_cast<float4 *>(grad_input)[idx] = dx;
+    float v[kVec];
+    float dy[kVec];
+    Vec128Traits<T>::Load(saved, idx, v);
+    Vec128Traits<T>::Load(grad_output, idx, dy);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      dy[i] = (v[i] > 0.0f && v[i] < 6.0f) ? dy[i] : 0.0f;
+    }
+    Vec128Traits<T>::Store(grad_input, idx, dy);
   }
-  const size_t tail = vec_n * 4 + idx;
-  if (idx < 4 && tail < numel) {
-    const float x = saved[tail];
-    grad_input[tail] = (x > 0.0f && x < 6.0f) ? grad_output[tail] : 0.0f;
+  const size_t tail = vec_n * kVec + idx;
+  if (idx < static_cast<size_t>(kVec) && tail < numel) {
+    const float x = common::cuda::Cast<float>(saved[tail]);
+    const float dy = common::cuda::Cast<float>(grad_output[tail]);
+    grad_input[tail] =
+        common::cuda::Cast<T>((x > 0.0f && x < 6.0f) ? dy : 0.0f);
   }
 }
 
@@ -170,13 +257,29 @@ std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
           ->cuda_stream();
   constexpr int kThreads = 256;
 
-  if (input->Dtype() == DataType::kFLOAT32 && numel >= 4 &&
-      IsAligned16(input->DataPtr()) && IsAligned16(output->DataPtr())) {
-    const size_t vec_n = (numel + 3) / 4;
-    const int blocks = static_cast<int>((vec_n + kThreads - 1) / kThreads);
-    ReLUForwardFloat4Kernel<<<blocks, kThreads, 0, cuda_stream>>>(
-        static_cast<const float *>(input->DataPtr()),
-        static_cast<float *>(output->DataPtr()), numel);
+  if (IsAligned16(input->DataPtr()) && IsAligned16(output->DataPtr()) &&
+      numel >= 8) {
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        input->Dtype(),
+        [=]<typename T>() {
+          if constexpr (std::is_same_v<T, float> || std::is_same_v<T, __half> ||
+                        std::is_same_v<T, __nv_bfloat16>) {
+            constexpr int kVec = Vec128Traits<T>::kElems;
+            const size_t vec_n = (numel + kVec - 1) / kVec;
+            const int blocks =
+                static_cast<int>((vec_n + kThreads - 1) / kThreads);
+            ReLUForwardVec128Kernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(input->DataPtr()),
+                static_cast<T *>(output->DataPtr()), numel);
+          } else {
+            const int blocks =
+                static_cast<int>((numel + kThreads - 1) / kThreads);
+            ReLUForwardKernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(input->DataPtr()),
+                static_cast<T *>(output->DataPtr()), numel);
+          }
+        },
+        "CUDA ReLUForwardVec128");
     return output;
   }
 
@@ -210,15 +313,31 @@ std::shared_ptr<Tensor> ReLUBackward(
           ->cuda_stream();
   constexpr int kThreads = 256;
 
-  if (grad_output->Dtype() == DataType::kFLOAT32 && numel >= 4 &&
-      IsAligned16(saved->DataPtr()) && IsAligned16(grad_output->DataPtr()) &&
-      IsAligned16(grad_input->DataPtr())) {
-    const size_t vec_n = (numel + 3) / 4;
-    const int blocks = static_cast<int>((vec_n + kThreads - 1) / kThreads);
-    ReLUBackwardFloat4Kernel<<<blocks, kThreads, 0, cuda_stream>>>(
-        static_cast<const float *>(saved->DataPtr()),
-        static_cast<const float *>(grad_output->DataPtr()),
-        static_cast<float *>(grad_input->DataPtr()), numel);
+  if (IsAligned16(saved->DataPtr()) && IsAligned16(grad_output->DataPtr()) &&
+      IsAligned16(grad_input->DataPtr()) && numel >= 8) {
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        grad_output->Dtype(),
+        [=]<typename T>() {
+          if constexpr (std::is_same_v<T, float> || std::is_same_v<T, __half> ||
+                        std::is_same_v<T, __nv_bfloat16>) {
+            constexpr int kVec = Vec128Traits<T>::kElems;
+            const size_t vec_n = (numel + kVec - 1) / kVec;
+            const int blocks =
+                static_cast<int>((vec_n + kThreads - 1) / kThreads);
+            ReLUBackwardVec128Kernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(saved->DataPtr()),
+                static_cast<const T *>(grad_output->DataPtr()),
+                static_cast<T *>(grad_input->DataPtr()), numel);
+          } else {
+            const int blocks =
+                static_cast<int>((numel + kThreads - 1) / kThreads);
+            ReLUBackwardKernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(saved->DataPtr()),
+                static_cast<const T *>(grad_output->DataPtr()),
+                static_cast<T *>(grad_input->DataPtr()), numel);
+          }
+        },
+        "CUDA ReLUBackwardVec128");
     return grad_input;
   }
 
@@ -251,13 +370,29 @@ std::shared_ptr<Tensor> ReLU6Forward(const std::shared_ptr<Tensor> &input) {
           ->cuda_stream();
   constexpr int kThreads = 256;
 
-  if (input->Dtype() == DataType::kFLOAT32 && numel >= 4 &&
-      IsAligned16(input->DataPtr()) && IsAligned16(output->DataPtr())) {
-    const size_t vec_n = (numel + 3) / 4;
-    const int blocks = static_cast<int>((vec_n + kThreads - 1) / kThreads);
-    ReLU6ForwardFloat4Kernel<<<blocks, kThreads, 0, cuda_stream>>>(
-        static_cast<const float *>(input->DataPtr()),
-        static_cast<float *>(output->DataPtr()), numel);
+  if (IsAligned16(input->DataPtr()) && IsAligned16(output->DataPtr()) &&
+      numel >= 8) {
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        input->Dtype(),
+        [=]<typename T>() {
+          if constexpr (std::is_same_v<T, float> || std::is_same_v<T, __half> ||
+                        std::is_same_v<T, __nv_bfloat16>) {
+            constexpr int kVec = Vec128Traits<T>::kElems;
+            const size_t vec_n = (numel + kVec - 1) / kVec;
+            const int blocks =
+                static_cast<int>((vec_n + kThreads - 1) / kThreads);
+            ReLU6ForwardVec128Kernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(input->DataPtr()),
+                static_cast<T *>(output->DataPtr()), numel);
+          } else {
+            const int blocks =
+                static_cast<int>((numel + kThreads - 1) / kThreads);
+            ReLU6ForwardKernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(input->DataPtr()),
+                static_cast<T *>(output->DataPtr()), numel);
+          }
+        },
+        "CUDA ReLU6ForwardVec128");
     return output;
   }
 
@@ -291,15 +426,31 @@ std::shared_ptr<Tensor> ReLU6Backward(
           ->cuda_stream();
   constexpr int kThreads = 256;
 
-  if (grad_output->Dtype() == DataType::kFLOAT32 && numel >= 4 &&
-      IsAligned16(saved->DataPtr()) && IsAligned16(grad_output->DataPtr()) &&
-      IsAligned16(grad_input->DataPtr())) {
-    const size_t vec_n = (numel + 3) / 4;
-    const int blocks = static_cast<int>((vec_n + kThreads - 1) / kThreads);
-    ReLU6BackwardFloat4Kernel<<<blocks, kThreads, 0, cuda_stream>>>(
-        static_cast<const float *>(saved->DataPtr()),
-        static_cast<const float *>(grad_output->DataPtr()),
-        static_cast<float *>(grad_input->DataPtr()), numel);
+  if (IsAligned16(saved->DataPtr()) && IsAligned16(grad_output->DataPtr()) &&
+      IsAligned16(grad_input->DataPtr()) && numel >= 8) {
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        grad_output->Dtype(),
+        [=]<typename T>() {
+          if constexpr (std::is_same_v<T, float> || std::is_same_v<T, __half> ||
+                        std::is_same_v<T, __nv_bfloat16>) {
+            constexpr int kVec = Vec128Traits<T>::kElems;
+            const size_t vec_n = (numel + kVec - 1) / kVec;
+            const int blocks =
+                static_cast<int>((vec_n + kThreads - 1) / kThreads);
+            ReLU6BackwardVec128Kernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(saved->DataPtr()),
+                static_cast<const T *>(grad_output->DataPtr()),
+                static_cast<T *>(grad_input->DataPtr()), numel);
+          } else {
+            const int blocks =
+                static_cast<int>((numel + kThreads - 1) / kThreads);
+            ReLU6BackwardKernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(saved->DataPtr()),
+                static_cast<const T *>(grad_output->DataPtr()),
+                static_cast<T *>(grad_input->DataPtr()), numel);
+          }
+        },
+        "CUDA ReLU6BackwardVec128");
     return grad_input;
   }
 

@@ -1,5 +1,6 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 
+#include <cstdlib>
 #include <format>
 #include <memory>
 #include <ostream>
@@ -107,6 +108,12 @@ void DeviceGuardImpl::MallocAsync(void **dev_ptr, size_t size, Stream *stream) {
 void DeviceGuardImpl::FreeAsync(void *dev_ptr, Stream *stream) {
   LOG(FATAL) << "DeviceGuardImpl::FreeAsync is not implemented";
 }
+
+void DeviceGuardImpl::MallocHost(void **host_ptr, size_t size) {
+  *host_ptr = std::malloc(size);
+}
+
+void DeviceGuardImpl::FreeHost(void *host_ptr) { std::free(host_ptr); }
 
 void DeviceGuardImpl::MemcpyAsync(void *dst, const void *src, size_t count,
                                   MemcpyKind kind, Stream *stream) {

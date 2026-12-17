@@ -147,6 +147,10 @@ class DeviceGuardImpl {
 
   virtual void FreeAsync(void *dev_ptr, Stream *stream);
 
+  virtual void MallocHost(void **host_ptr, size_t size);
+
+  virtual void FreeHost(void *host_ptr);
+
   virtual void Memcpy(void *dst, const void *src, size_t count,
                       MemcpyKind kind) = 0;
 

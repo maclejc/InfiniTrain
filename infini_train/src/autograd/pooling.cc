@@ -36,6 +36,7 @@ void MaxPool2d::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
   CHECK_EQ(output_tensors.size(), 2);
   input_dims_ = input_tensors[0]->Dims();
+  input_dtype_ = input_tensors[0]->Dtype();
   ctx_.MarkNonDifferentiable({output_tensors[1]});
   ctx_.SaveForBackward({output_tensors[1]});
 }
@@ -46,7 +47,10 @@ std::vector<std::shared_ptr<Tensor>> MaxPool2d::Backward(
   CHECK_EQ(saved_tensors.size(), 1);
   CHECK_GE(grad_outputs.size(), 1);
   const auto &indices = saved_tensors[0];
-  const auto grad_output = EnsureContiguous(grad_outputs[0]);
+  auto grad_output = EnsureContiguous(grad_outputs[0]);
+  if (grad_output->Dtype() != input_dtype_) {
+    grad_output = std::make_shared<Tensor>(grad_output->To(input_dtype_));
+  }
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MaxPool2dBackward"}, grad_output, indices, input_dims_)};
@@ -68,12 +72,16 @@ void AdaptiveAvgPool2d::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
   input_dims_ = input_tensors[0]->Dims();
+  input_dtype_ = input_tensors[0]->Dtype();
 }
 
 std::vector<std::shared_ptr<Tensor>> AdaptiveAvgPool2d::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto grad_output = EnsureContiguous(grad_outputs[0]);
+  auto grad_output = EnsureContiguous(grad_outputs[0]);
+  if (grad_output->Dtype() != input_dtype_) {
+    grad_output = std::make_shared<Tensor>(grad_output->To(input_dtype_));
+  }
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "AdaptiveAvgPool2dBackward"}, grad_output, input_dims_)};

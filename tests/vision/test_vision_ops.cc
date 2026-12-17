@@ -2,6 +2,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -10,6 +12,8 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -498,6 +502,170 @@ TEST_P(VisionOpsTest, GradScalerUnscaleStepSkipBackoffAndStateDict) {
   GradScaler restored(64.0f);
   restored.LoadStateDict(scaler.StateDict());
   EXPECT_FLOAT_EQ(restored.get_scale(), 8.0f);
+}
+
+TEST_P(VisionOpsTest, FusedBatchNormActivationAndOptions) {
+  const auto dev = GetDevice();
+
+  // 1) Fused BatchNorm2d + ReLU / ReLU6 matches unfused BN -> ReLU / ReLU6
+  for (const auto act : {nn::BnActivation::kRelu, nn::BnActivation::kRelu6}) {
+    for (const bool is_train : {true, false}) {
+      auto bn_fused =
+          std::make_shared<nn::BatchNorm2d>(2, 1e-5f, 0.1f, dev, true, true);
+      auto bn_ref =
+          std::make_shared<nn::BatchNorm2d>(2, 1e-5f, 0.1f, dev, true, true);
+      bn_fused->set_activation(act);
+      bn_ref->LoadStateDict(bn_fused->StateDict());
+
+      auto w = MakeTensor({2}, {1.2f, 0.8f}, dev, true);
+      auto b = MakeTensor({2}, {-0.5f, 2.5f}, dev, true);
+      bn_fused->mutable_parameter("weight")->get()->CopyFrom(*w);
+      bn_fused->mutable_parameter("bias")->get()->CopyFrom(*b);
+      bn_ref->mutable_parameter("weight")->get()->CopyFrom(*w);
+      bn_ref->mutable_parameter("bias")->get()->CopyFrom(*b);
+
+      bn_fused->Train(is_train);
+      bn_ref->Train(is_train);
+
+      const std::vector<float> x_vals = {-2.0f, -0.5f, 0.2f,  1.5f, 3.0f, 5.0f,
+                                         7.0f,  9.0f,  -1.0f, 0.0f, 1.0f, 2.0f,
+                                         4.0f,  6.0f,  8.0f,  10.0f};
+      const std::vector<float> gy_vals = {
+          0.5f, -1.0f, 1.5f,  2.0f, -0.5f, 1.0f,   0.25f, -0.75f,
+          1.0f, 2.0f,  -1.0f, 0.5f, 0.75f, -0.25f, 1.25f, 0.5f};
+
+      auto x_f = MakeTensor({2, 2, 2, 2}, x_vals, dev, true);
+      auto x_r = MakeTensor({2, 2, 2, 2}, x_vals, dev, true);
+
+      auto y_f = bn_fused->Forward({x_f})[0];
+      auto y_r = bn_ref->Forward({x_r})[0];
+      if (act == nn::BnActivation::kRelu) {
+        y_r = nn::ReLU().Forward({y_r})[0];
+      } else {
+        y_r = nn::ReLU6().Forward({y_r})[0];
+      }
+
+      auto yf_cpu = y_f->To(Device());
+      const float *yfp = static_cast<const float *>(yf_cpu.DataPtr());
+      test::ExpectTensorNear(
+          y_r, std::vector<float>(yfp, yfp + yf_cpu.NumElements()), 1e-5f);
+
+      BackwardWeighted(y_f, gy_vals);
+      BackwardWeighted(y_r, gy_vals);
+
+      auto dxf_cpu = x_f->grad()->To(Device());
+      const float *dxfp = static_cast<const float *>(dxf_cpu.DataPtr());
+      test::ExpectTensorNear(
+          x_r->grad(), std::vector<float>(dxfp, dxfp + dxf_cpu.NumElements()),
+          1e-4f);
+
+      auto dwf_cpu = bn_fused->parameter("weight")->grad()->To(Device());
+      const float *dwfp = static_cast<const float *>(dwf_cpu.DataPtr());
+      test::ExpectTensorNear(bn_ref->parameter("weight")->grad(),
+                             std::vector<float>(dwfp, dwfp + 2), 1e-4f);
+
+      auto dbf_cpu = bn_fused->parameter("bias")->grad()->To(Device());
+      const float *dbfp = static_cast<const float *>(dbf_cpu.DataPtr());
+      test::ExpectTensorNear(bn_ref->parameter("bias")->grad(),
+                             std::vector<float>(dbfp, dbfp + 2), 1e-4f);
+    }
+  }
+
+  // 2) BatchNorm2d with affine=false and track_running_stats=false
+  {
+    auto bn_plain =
+        std::make_shared<nn::BatchNorm2d>(2, 1e-5f, 0.1f, dev, false, false);
+    EXPECT_TRUE(bn_plain->Parameters().empty());
+    EXPECT_TRUE(bn_plain->Buffers().empty());
+    EXPECT_FALSE(bn_plain->affine());
+    EXPECT_FALSE(bn_plain->track_running_stats());
+    bn_plain->Eval();  // track_running_stats=false still normalizes per-batch
+    auto x = MakeTensor({1, 2, 2, 2}, {1, 3, 1, 3, 2, 2, 4, 4}, dev, true);
+    auto y = bn_plain->Forward({x})[0];
+    const float inv_std = 1.0f / std::sqrt(1.0f + 1e-5f);
+    test::ExpectTensorNear(y,
+                           {-inv_std, inv_std, -inv_std, inv_std, -inv_std,
+                            -inv_std, inv_std, inv_std},
+                           1e-4f);
+    BackwardWeighted(y, {1, 2, 3, 4, 0, 1, 0, 1});
+    test::ExpectTensorNear(
+        x->grad(),
+        {-1.0f * inv_std, -1.0f * inv_std, 1.0f * inv_std, 1.0f * inv_std,
+         -0.5f * inv_std, 0.5f * inv_std, -0.5f * inv_std, 0.5f * inv_std},
+        1e-4f);
+  }
+}
+
+TEST_P(VisionOpsTest, LowPrecisionAutocastConvBnPoolAndSafetensors) {
+  const auto dev = GetDevice();
+  const DataType amp_dt =
+      IsAccelerator() ? DataType::kFLOAT16 : DataType::kBFLOAT16;
+
+  std::vector<std::shared_ptr<nn::Module>> layers;
+  layers.push_back(
+      std::make_shared<nn::Conv2d>(3, 8, 7, 2, 3, 1, 1, false, dev));
+  auto bn = std::make_shared<nn::BatchNorm2d>(8, 1e-5f, 0.1f, dev);
+  bn->set_activation(nn::BnActivation::kRelu);
+  layers.push_back(bn);
+  layers.push_back(std::make_shared<nn::MaxPool2d>(3, 2, 1));
+  layers.push_back(std::make_shared<nn::AdaptiveAvgPool2d>(1));
+  layers.push_back(std::make_shared<nn::Flatten>(1, -1));
+  auto net = std::make_shared<nn::Sequential>(std::move(layers));
+
+  auto x = MakeTensor({2, 3, 16, 16},
+                      std::vector<float>(2 * 3 * 16 * 16, 0.25f), dev, true);
+  {
+    AutocastGuard guard(dev.type(), amp_dt);
+    auto y = net->Forward({x})[0];
+    EXPECT_EQ(y->Dims(), (std::vector<int64_t>{2, 8}));
+    EXPECT_EQ(y->Dtype(), amp_dt);
+    y = y + y;
+    EXPECT_EQ(y->Dtype(), amp_dt);
+    auto grad = std::make_shared<Tensor>(y->Dims(), y->Dtype(), dev);
+    grad->Fill(1.0f);
+    y->Backward(grad);
+  }
+  ASSERT_NE(x->grad(), nullptr);
+  EXPECT_EQ(x->grad()->Dtype(), DataType::kFLOAT32);
+  for (const auto &p : net->Parameters()) {
+    ASSERT_NE(p->grad(), nullptr);
+    EXPECT_EQ(p->grad()->Dtype(), DataType::kFLOAT32);
+  }
+
+  // Test Module::To(kBFLOAT16) + Forward + StateDictFile save/load without
+  // bad_weak_ptr
+  net->To(DataType::kBFLOAT16);
+  auto x_bf16 = std::make_shared<Tensor>(x->To(DataType::kBFLOAT16));
+  auto y_bf16 = net->Forward({x_bf16})[0];
+  EXPECT_EQ(y_bf16->Dims(), (std::vector<int64_t>{2, 8}));
+  const auto tmp_path = std::filesystem::temp_directory_path() /
+                        (IsAccelerator() ? "infini_train_bf16_cuda.safetensors"
+                                         : "infini_train_bf16_cpu.safetensors");
+  Checkpoint::SaveStateDictFile(tmp_path, net->StateDict());
+  auto loaded = Checkpoint::LoadStateDictFile(tmp_path);
+  std::filesystem::remove(tmp_path);
+  net->LoadStateDict(loaded);
+}
+
+TEST_P(VisionOpsTest, GradScalerUnscaleAndOverflowStep) {
+  const auto dev = GetDevice();
+  auto param = MakeTensor({2}, {1.0f, -2.0f}, dev, true);
+  optimizers::SGD opt({param}, 0.1f);
+  GradScaler scaler(65536.0f, 2.0f, 0.5f, 2000, true);
+
+  param->set_grad(MakeTensor({2}, {65536.0f, -131072.0f}, dev));
+  EXPECT_TRUE(scaler.Step(opt));
+  scaler.Update();
+  test::ExpectTensorNear(param->grad(), {1.0f, -2.0f}, 1e-6f);
+  test::ExpectTensorNear(param, {0.9f, -1.8f}, 1e-6f);
+  EXPECT_FLOAT_EQ(scaler.get_scale(), 65536.0f);
+
+  param->set_grad(
+      MakeTensor({2}, {std::numeric_limits<float>::infinity(), 1.0f}, dev));
+  EXPECT_FALSE(scaler.Step(opt));
+  scaler.Update();
+  test::ExpectTensorNear(param, {0.9f, -1.8f}, 1e-6f);
+  EXPECT_FLOAT_EQ(scaler.get_scale(), 32768.0f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(VisionOpsTest);

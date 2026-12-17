@@ -296,6 +296,16 @@ void CudaGuardImpl::FreeAsync(void *dev_ptr, Stream *stream) {
   CUDA_CHECK(cudaFreeAsync(dev_ptr, cuda_stream));
 }
 
+void CudaGuardImpl::MallocHost(void **host_ptr, size_t size) {
+  CUDA_CHECK(cudaMallocHost(host_ptr, size));
+}
+
+void CudaGuardImpl::FreeHost(void *host_ptr) {
+  if (host_ptr != nullptr) {
+    CUDA_CHECK(cudaFreeHost(host_ptr));
+  }
+}
+
 void CudaGuardImpl::Memcpy(void *dst, const void *src, size_t count,
                            MemcpyKind kind) {
   if (kind == MemcpyKind::kH2D) {

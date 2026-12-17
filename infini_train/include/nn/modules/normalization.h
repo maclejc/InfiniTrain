@@ -5,6 +5,7 @@
 #include <memory>
 #include <vector>
 
+#include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 
@@ -13,6 +14,7 @@ class Tensor;
 }  // namespace infini_train
 
 namespace infini_train::nn {
+using BnActivation = autograd::BnActivation;
 class LayerNorm : public CloneableModule<LayerNorm> {
  public:
   static constexpr char kType[] = "LayerNorm";
@@ -54,7 +56,8 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
   static constexpr char kBufferNumBatchesTrackedName[] = "num_batches_tracked";
 
   explicit BatchNorm2d(int64_t num_features, float eps = 1e-5f,
-                       float momentum = 0.1f, Device device = Device());
+                       float momentum = 0.1f, Device device = Device(),
+                       bool affine = true, bool track_running_stats = true);
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -62,6 +65,10 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
   int64_t num_features() const;
   float eps() const;
   float momentum() const;
+  bool affine() const;
+  bool track_running_stats() const;
+  void set_activation(BnActivation activation);
+  BnActivation activation() const;
 
  private:
   void ResetParameters();
@@ -69,5 +76,8 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
   int64_t num_features_ = 0;
   float eps_ = 1e-5f;
   float momentum_ = 0.1f;
+  bool affine_ = true;
+  bool track_running_stats_ = true;
+  BnActivation activation_ = BnActivation::kNone;
 };
 }  // namespace infini_train::nn

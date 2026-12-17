@@ -145,6 +145,145 @@ __global__ void AddConvBiasKernel(T *__restrict__ output,
   output[idx] = common::cuda::Add(output[idx], bias[c]);
 }
 
+inline bool IsAlignedPtr(const void *ptr, uintptr_t align) {
+  return (reinterpret_cast<uintptr_t>(ptr) & (align - 1)) == 0;
+}
+
+template <typename VecT, typename T>
+__global__ void TransposeNCHWToCNHWVecKernel(const VecT *__restrict__ src,
+                                             VecT *__restrict__ dst,
+                                             int64_t total_vec, int64_t N,
+                                             int64_t C, int64_t HW_vec) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_vec) {
+    return;
+  }
+  int64_t hw_v, n, c;
+  if (total_vec <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t hw_u = static_cast<uint32_t>(HW_vec);
+    const uint32_t n_u = static_cast<uint32_t>(N);
+    hw_v = u_idx % hw_u;
+    const uint32_t t = u_idx / hw_u;
+    n = t % n_u;
+    c = t / n_u;
+  } else {
+    hw_v = idx % HW_vec;
+    const int64_t t = idx / HW_vec;
+    n = t % N;
+    c = t / N;
+  }
+  dst[idx] = src[(n * C + c) * HW_vec + hw_v];
+}
+
+template <typename VecT, typename T>
+__global__ void TransposeCNHWToNCHWBiasVecKernel(const VecT *__restrict__ src,
+                                                 const T *__restrict__ bias,
+                                                 VecT *__restrict__ dst,
+                                                 int64_t total_vec, int64_t N,
+                                                 int64_t C, int64_t HW_vec) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_vec) {
+    return;
+  }
+  int64_t hw_v, c, n;
+  if (total_vec <= 0x7fffffffLL) {
+    const uint32_t u_idx = static_cast<uint32_t>(idx);
+    const uint32_t hw_u = static_cast<uint32_t>(HW_vec);
+    const uint32_t c_u = static_cast<uint32_t>(C);
+    hw_v = u_idx % hw_u;
+    const uint32_t t = u_idx / hw_u;
+    c = t % c_u;
+    n = t / c_u;
+  } else {
+    hw_v = idx % HW_vec;
+    const int64_t t = idx / HW_vec;
+    c = t % C;
+    n = t / C;
+  }
+  VecT val = src[(c * N + n) * HW_vec + hw_v];
+  if (bias != nullptr) {
+    constexpr int kElems = static_cast<int>(sizeof(VecT) / sizeof(T));
+    T *elems = reinterpret_cast<T *>(&val);
+    const T b_val = bias[c];
+#pragma unroll
+    for (int i = 0; i < kElems; ++i) {
+      elems[i] = common::cuda::Add(elems[i], b_val);
+    }
+  }
+  dst[idx] = val;
+}
+
+template <typename T>
+__global__ void TransposeNCHWToCNHWTiledKernel(const T *__restrict__ src,
+                                               T *__restrict__ dst, int64_t N,
+                                               int64_t C, int64_t HW) {
+  __shared__ T tile[32][33];
+  const int64_t hw = static_cast<int64_t>(blockIdx.z);
+  const int64_t c0 = static_cast<int64_t>(blockIdx.x) * 32;
+  const int64_t n0 = static_cast<int64_t>(blockIdx.y) * 32;
+
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+#pragma unroll
+  for (int i = 0; i < 32; i += 8) {
+    const int64_t n = n0 + ty + i;
+    const int64_t c = c0 + tx;
+    if (n < N && c < C) {
+      tile[ty + i][tx] = src[(n * C + c) * HW + hw];
+    }
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int i = 0; i < 32; i += 8) {
+    const int64_t c = c0 + ty + i;
+    const int64_t n = n0 + tx;
+    if (c < C && n < N) {
+      dst[(c * N + n) * HW + hw] = tile[tx][ty + i];
+    }
+  }
+}
+
+template <typename T>
+__global__ void TransposeCNHWToNCHWBiasTiledKernel(const T *__restrict__ src,
+                                                   const T *__restrict__ bias,
+                                                   T *__restrict__ dst,
+                                                   int64_t N, int64_t C,
+                                                   int64_t HW) {
+  __shared__ T tile[32][33];
+  const int64_t hw = static_cast<int64_t>(blockIdx.z);
+  const int64_t n0 = static_cast<int64_t>(blockIdx.x) * 32;
+  const int64_t c0 = static_cast<int64_t>(blockIdx.y) * 32;
+
+  const int tx = threadIdx.x;
+  const int ty = threadIdx.y;
+#pragma unroll
+  for (int i = 0; i < 32; i += 8) {
+    const int64_t c = c0 + ty + i;
+    const int64_t n = n0 + tx;
+    if (c < C && n < N) {
+      T val = src[(c * N + n) * HW + hw];
+      if (bias != nullptr) {
+        val = common::cuda::Add(val, bias[c]);
+      }
+      tile[ty + i][tx] = val;
+    }
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int i = 0; i < 32; i += 8) {
+    const int64_t n = n0 + ty + i;
+    const int64_t c = c0 + tx;
+    if (n < N && c < C) {
+      dst[(n * C + c) * HW + hw] = tile[tx][ty + i];
+    }
+  }
+}
+
 template <typename T>
 __global__ void TransposeNCHWToCNHWKernel(const T *__restrict__ src,
                                           T *__restrict__ dst,
@@ -204,6 +343,83 @@ __global__ void TransposeCNHWToNCHWBiasKernel(const T *__restrict__ src,
     val = common::cuda::Add(val, bias[c]);
   }
   dst[idx] = val;
+}
+
+template <typename T>
+void LaunchTransposeNCHWToCNHW(const T *src, T *dst, int64_t N, int64_t C,
+                               int64_t HW, cudaStream_t stream) {
+  constexpr int kThreads = 256;
+  const int64_t slice_bytes = HW * static_cast<int64_t>(sizeof(T));
+  if (slice_bytes % 16 == 0 && IsAlignedPtr(src, 16) && IsAlignedPtr(dst, 16)) {
+    const int64_t hw_vec = slice_bytes / 16;
+    const int64_t total_vec = N * C * hw_vec;
+    const int blocks = static_cast<int>((total_vec + kThreads - 1) / kThreads);
+    TransposeNCHWToCNHWVecKernel<uint4, T><<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const uint4 *>(src), reinterpret_cast<uint4 *>(dst),
+        total_vec, N, C, hw_vec);
+    return;
+  }
+  if (slice_bytes % 8 == 0 && IsAlignedPtr(src, 8) && IsAlignedPtr(dst, 8)) {
+    const int64_t hw_vec = slice_bytes / 8;
+    const int64_t total_vec = N * C * hw_vec;
+    const int blocks = static_cast<int>((total_vec + kThreads - 1) / kThreads);
+    TransposeNCHWToCNHWVecKernel<uint2, T><<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const uint2 *>(src), reinterpret_cast<uint2 *>(dst),
+        total_vec, N, C, hw_vec);
+    return;
+  }
+  if (HW == 1 || (HW <= 64 && N >= 8 && C >= 8)) {
+    const dim3 grid(static_cast<unsigned int>((C + 31) / 32),
+                    static_cast<unsigned int>((N + 31) / 32),
+                    static_cast<unsigned int>(HW));
+    const dim3 block(32, 8);
+    TransposeNCHWToCNHWTiledKernel<T>
+        <<<grid, block, 0, stream>>>(src, dst, N, C, HW);
+    return;
+  }
+  const int64_t total_numel = N * C * HW;
+  const int blocks = static_cast<int>((total_numel + kThreads - 1) / kThreads);
+  TransposeNCHWToCNHWKernel<T>
+      <<<blocks, kThreads, 0, stream>>>(src, dst, total_numel, N, C, HW);
+}
+
+template <typename T>
+void LaunchTransposeCNHWToNCHWBias(const T *src, const T *bias, T *dst,
+                                   int64_t N, int64_t C, int64_t HW,
+                                   cudaStream_t stream) {
+  constexpr int kThreads = 256;
+  const int64_t slice_bytes = HW * static_cast<int64_t>(sizeof(T));
+  if (slice_bytes % 16 == 0 && IsAlignedPtr(src, 16) && IsAlignedPtr(dst, 16)) {
+    const int64_t hw_vec = slice_bytes / 16;
+    const int64_t total_vec = N * C * hw_vec;
+    const int blocks = static_cast<int>((total_vec + kThreads - 1) / kThreads);
+    TransposeCNHWToNCHWBiasVecKernel<uint4, T><<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const uint4 *>(src), bias,
+        reinterpret_cast<uint4 *>(dst), total_vec, N, C, hw_vec);
+    return;
+  }
+  if (slice_bytes % 8 == 0 && IsAlignedPtr(src, 8) && IsAlignedPtr(dst, 8)) {
+    const int64_t hw_vec = slice_bytes / 8;
+    const int64_t total_vec = N * C * hw_vec;
+    const int blocks = static_cast<int>((total_vec + kThreads - 1) / kThreads);
+    TransposeCNHWToNCHWBiasVecKernel<uint2, T><<<blocks, kThreads, 0, stream>>>(
+        reinterpret_cast<const uint2 *>(src), bias,
+        reinterpret_cast<uint2 *>(dst), total_vec, N, C, hw_vec);
+    return;
+  }
+  if (HW == 1 || (HW <= 64 && N >= 8 && C >= 8)) {
+    const dim3 grid(static_cast<unsigned int>((N + 31) / 32),
+                    static_cast<unsigned int>((C + 31) / 32),
+                    static_cast<unsigned int>(HW));
+    const dim3 block(32, 8);
+    TransposeCNHWToNCHWBiasTiledKernel<T>
+        <<<grid, block, 0, stream>>>(src, bias, dst, N, C, HW);
+    return;
+  }
+  const int64_t total_numel = N * C * HW;
+  const int blocks = static_cast<int>((total_numel + kThreads - 1) / kThreads);
+  TransposeCNHWToNCHWBiasKernel<T>
+      <<<blocks, kThreads, 0, stream>>>(src, bias, dst, total_numel, N, C, HW);
 }
 
 template <typename T>
@@ -1394,15 +1610,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
         GetWorkspacePtr(1, static_cast<size_t>(total_out) * elem_size, device);
 
     if (is_1x1) {
-      const int64_t total_in = N * C_in * HW;
-      const int in_blocks =
-          static_cast<int>((total_in + kThreads - 1) / kThreads);
       core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
           dtype,
           [=]<typename T>() {
-            TransposeNCHWToCNHWKernel<<<in_blocks, kThreads, 0, cuda_stream>>>(
+            LaunchTransposeNCHWToCNHW<T>(
                 static_cast<const T *>(input->DataPtr()),
-                static_cast<T *>(col_cnhw), total_in, N, C_in, HW);
+                static_cast<T *>(col_cnhw), N, C_in, HW, cuda_stream);
           },
           "CUDA Conv2d 1x1 NCHW->CNHW");
     } else {
@@ -1438,16 +1651,14 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                      .output_dtype = dtype,
                  });
 
-    const int out_blocks =
-        static_cast<int>((total_out + kThreads - 1) / kThreads);
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
         dtype,
         [=]<typename T>() {
-          TransposeCNHWToNCHWBiasKernel<<<out_blocks, kThreads, 0,
-                                          cuda_stream>>>(
+          LaunchTransposeCNHWToNCHWBias<T>(
               static_cast<const T *>(y_cnhw),
               bias ? static_cast<const T *>(bias->DataPtr()) : nullptr,
-              static_cast<T *>(output->DataPtr()), total_out, N, C_out, out_HW);
+              static_cast<T *>(output->DataPtr()), N, C_out, out_HW,
+              cuda_stream);
         },
         "CUDA Conv2d CNHW->NCHW+Bias");
     return output;
@@ -1781,15 +1992,12 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
       ws0 = GetWorkspacePtr(0, static_cast<size_t>(total_col) * elem_size,
                             device);
       if (is_1x1) {
-        const int in_blocks =
-            static_cast<int>((total_in + kThreads - 1) / kThreads);
         core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
             dtype,
             [=]<typename T>() {
-              TransposeNCHWToCNHWKernel<<<in_blocks, kThreads, 0,
-                                          cuda_stream>>>(
+              LaunchTransposeNCHWToCNHW<T>(
                   static_cast<const T *>(input->DataPtr()),
-                  static_cast<T *>(ws0), total_in, N, C_in, HW);
+                  static_cast<T *>(ws0), N, C_in, HW, cuda_stream);
             },
             "CUDA Conv2dBackward 1x1 NCHW->CNHW");
       } else {
@@ -1812,14 +2020,12 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
     if (N > 1) {
       void *ws1 = GetWorkspacePtr(1, static_cast<size_t>(total_out) * elem_size,
                                   device);
-      const int dy_blocks =
-          static_cast<int>((total_out + kThreads - 1) / kThreads);
       core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
           dtype,
           [=]<typename T>() {
-            TransposeNCHWToCNHWKernel<<<dy_blocks, kThreads, 0, cuda_stream>>>(
+            LaunchTransposeNCHWToCNHW<T>(
                 static_cast<const T *>(grad_output->DataPtr()),
-                static_cast<T *>(ws1), total_out, N, C_out, out_HW);
+                static_cast<T *>(ws1), N, C_out, out_HW, cuda_stream);
           },
           "CUDA Conv2dBackward dY NCHW->CNHW");
       dy_cnhw = ws1;
@@ -1894,12 +2100,11 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
           core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
               dtype,
               [=]<typename T>() {
-                TransposeCNHWToNCHWBiasKernel<<<dx_blocks, kThreads, 0,
-                                                cuda_stream>>>(
+                LaunchTransposeCNHWToNCHWBias<T>(
                     static_cast<const T *>(dcol_cnhw),
                     static_cast<const T *>(nullptr),
-                    static_cast<T *>(grad_input->DataPtr()), total_in, N, C_in,
-                    HW);
+                    static_cast<T *>(grad_input->DataPtr()), N, C_in, HW,
+                    cuda_stream);
               },
               "CUDA Conv2dBackward 1x1 CNHW->NCHW");
         } else {

@@ -73,8 +73,9 @@ Conv2d::Conv2d(int64_t in_channels, int64_t out_channels,
 std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  return std::make_shared<autograd::Conv2d>(stride_, padding_, dilation_,
-                                            groups_)
+  return std::make_shared<autograd::Conv2d>(
+             stride_, padding_, dilation_, groups_, input_tensors[0]->Dtype(),
+             parameters_[kParamWeightName]->Dtype())
       ->Apply(bias_
                   ? std::vector<
                         std::shared_ptr<Tensor>>{input_tensors[0],

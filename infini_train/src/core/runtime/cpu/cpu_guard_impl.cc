@@ -157,6 +157,12 @@ void CpuGuardImpl::FreeAsync(void *dev_ptr, Stream *stream) {
   Free(dev_ptr);
 }
 
+void CpuGuardImpl::MallocHost(void **host_ptr, size_t size) {
+  *host_ptr = std::malloc(size);
+}
+
+void CpuGuardImpl::FreeHost(void *host_ptr) { std::free(host_ptr); }
+
 void CpuGuardImpl::Memcpy(void *dst, const void *src, size_t count,
                           MemcpyKind kind) {
   CHECK(kind == MemcpyKind::kD2D) << std::format(

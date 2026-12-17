@@ -72,6 +72,10 @@ class CpuGuardImpl final : public DeviceGuardImpl {
 
   void FreeAsync(void *dev_ptr, Stream *stream) override;
 
+  void MallocHost(void **host_ptr, size_t size) override;
+
+  void FreeHost(void *host_ptr) override;
+
   void Memcpy(void *dst, const void *src, size_t count,
               MemcpyKind kind) override;
 

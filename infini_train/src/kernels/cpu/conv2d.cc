@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -77,17 +78,26 @@ void Col2ImCpu(const float *data_col, int64_t C, int64_t H, int64_t W,
 
 }  // namespace
 
-std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &weight,
-                                      const std::shared_ptr<Tensor> &bias,
+std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input_arg,
+                                      const std::shared_ptr<Tensor> &weight_arg,
+                                      const std::shared_ptr<Tensor> &bias_arg,
                                       std::array<int64_t, 2> stride,
                                       std::array<int64_t, 2> padding,
                                       std::array<int64_t, 2> dilation,
                                       int64_t groups) {
-  CHECK_EQ(static_cast<int>(input->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
-  CHECK_EQ(static_cast<int>(weight->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
+  const DataType orig_dtype = input_arg->Dtype();
+  auto input =
+      orig_dtype == DataType::kFLOAT32
+          ? input_arg
+          : std::make_shared<Tensor>(input_arg->To(DataType::kFLOAT32));
+  auto weight =
+      weight_arg->Dtype() == DataType::kFLOAT32
+          ? weight_arg
+          : std::make_shared<Tensor>(weight_arg->To(DataType::kFLOAT32));
+  std::shared_ptr<Tensor> bias = bias_arg;
+  if (bias_arg && bias_arg->Dtype() != DataType::kFLOAT32) {
+    bias = std::make_shared<Tensor>(bias_arg->To(DataType::kFLOAT32));
+  }
   const auto &in_dims = input->Dims();
   const auto &w_dims = weight->Dims();
   CHECK_EQ(in_dims.size(), 4) << "Conv2d expects 4D NCHW input";
@@ -136,6 +146,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const int64_t C_out_g = C_out / groups;
   const int64_t K = C_in_g * kH * kW;
 
+  auto wrap_out = [orig_dtype](const std::shared_ptr<Tensor> &out) {
+    return orig_dtype == DataType::kFLOAT32
+               ? out
+               : std::make_shared<Tensor>(out->To(orig_dtype));
+  };
+
   if (groups == C_in) {
     // Specialized depthwise convolution path (supports channel multiplier >= 1)
     const int64_t mult = C_out / C_in;
@@ -167,7 +183,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
         }
       }
     }
-    return output;
+    return wrap_out(output);
   }
 
   if (kH == 1 && kW == 1 && sH == 1 && sW == 1 && pH == 0 && pW == 0 &&
@@ -184,7 +200,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
         y_mat.colwise() += b_vec;
       }
     }
-    return output;
+    return wrap_out(output);
   }
 
 #pragma omp parallel if (N >= 2)
@@ -212,18 +228,30 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
       }
     }
   }
-  return output;
+  return wrap_out(output);
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-Conv2dBackward(const std::shared_ptr<Tensor> &input,
-               const std::shared_ptr<Tensor> &weight,
-               const std::shared_ptr<Tensor> &grad_output,
+Conv2dBackward(const std::shared_ptr<Tensor> &input_arg,
+               const std::shared_ptr<Tensor> &weight_arg,
+               const std::shared_ptr<Tensor> &grad_output_arg,
                std::array<int64_t, 2> stride, std::array<int64_t, 2> padding,
                std::array<int64_t, 2> dilation, int64_t groups, bool has_bias) {
-  CHECK_EQ(static_cast<int>(input->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
+  const DataType orig_in_dtype = input_arg->Dtype();
+  const DataType orig_w_dtype = weight_arg->Dtype();
+  auto input =
+      orig_in_dtype == DataType::kFLOAT32
+          ? input_arg
+          : std::make_shared<Tensor>(input_arg->To(DataType::kFLOAT32));
+  auto weight =
+      orig_w_dtype == DataType::kFLOAT32
+          ? weight_arg
+          : std::make_shared<Tensor>(weight_arg->To(DataType::kFLOAT32));
+  auto grad_output =
+      grad_output_arg->Dtype() == DataType::kFLOAT32
+          ? grad_output_arg
+          : std::make_shared<Tensor>(grad_output_arg->To(DataType::kFLOAT32));
   CHECK_GT(dilation[0], 0);
   CHECK_GT(dilation[1], 0);
 
@@ -265,6 +293,23 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
   const float *dy_ptr = static_cast<const float *>(grad_output->DataPtr());
   float *dx_ptr = static_cast<float *>(grad_input->DataPtr());
   float *dw_ptr = static_cast<float *>(grad_weight->DataPtr());
+
+  auto wrap_grads = [orig_in_dtype, orig_w_dtype](std::shared_ptr<Tensor> dx,
+                                                  std::shared_ptr<Tensor> dw,
+                                                  std::shared_ptr<Tensor> db)
+      -> std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                    std::shared_ptr<Tensor>> {
+    if (dx && orig_in_dtype != DataType::kFLOAT32) {
+      dx = std::make_shared<Tensor>(dx->To(orig_in_dtype));
+    }
+    if (dw && orig_w_dtype != DataType::kFLOAT32) {
+      dw = std::make_shared<Tensor>(dw->To(orig_w_dtype));
+    }
+    if (db && orig_w_dtype != DataType::kFLOAT32) {
+      db = std::make_shared<Tensor>(db->To(orig_w_dtype));
+    }
+    return {dx, dw, db};
+  };
 
   if (has_bias) {
     float *db_ptr = static_cast<float *>(grad_bias->DataPtr());
@@ -341,7 +386,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
         }
       }
     }
-    return {grad_input, grad_weight, grad_bias};
+    return wrap_grads(grad_input, grad_weight, grad_bias);
   }
 
   if (kH == 1 && kW == 1 && sH == 1 && sW == 1 && pH == 0 && pW == 0 &&
@@ -354,42 +399,64 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
       Eigen::Map<RowMajorMatrix> dx_mat(dx_ptr + n * C_in * HW, C_in, HW);
       dx_mat.noalias() = w_mat.transpose() * dy_mat;
     }
-    for (int64_t n = 0; n < N; ++n) {
-      Eigen::Map<const RowMajorMatrix> dy_mat(dy_ptr + n * C_out * out_HW,
-                                              C_out, out_HW);
-      Eigen::Map<const RowMajorMatrix> x_mat(x_ptr + n * C_in * HW, C_in, HW);
-      Eigen::Map<RowMajorMatrix> dw_mat(dw_ptr, C_out, C_in);
-      dw_mat.noalias() += dy_mat * x_mat.transpose();
+    constexpr int64_t kOcTile = 32;
+    const int64_t num_oc_tiles = (C_out + kOcTile - 1) / kOcTile;
+#pragma omp parallel for if (num_oc_tiles >= 2)
+    for (int64_t tile = 0; tile < num_oc_tiles; ++tile) {
+      const int64_t oc0 = tile * kOcTile;
+      const int64_t blk = std::min(kOcTile, C_out - oc0);
+      Eigen::Map<RowMajorMatrix> dw_rows(dw_ptr + oc0 * C_in, blk, C_in);
+      for (int64_t n = 0; n < N; ++n) {
+        Eigen::Map<const RowMajorMatrix> dy_rows(
+            dy_ptr + n * C_out * out_HW + oc0 * out_HW, blk, out_HW);
+        Eigen::Map<const RowMajorMatrix> x_mat(x_ptr + n * C_in * HW, C_in, HW);
+        dw_rows.noalias() += dy_rows * x_mat.transpose();
+      }
     }
-    return {grad_input, grad_weight, grad_bias};
+    return wrap_grads(grad_input, grad_weight, grad_bias);
   }
 
-  std::vector<float> col_buf(C_in * kH * kW * out_HW);
-  std::vector<float> dcol_buf(C_in * kH * kW * out_HW);
-  for (int64_t n = 0; n < N; ++n) {
-    const float *x_n = x_ptr + n * C_in * HW;
-    const float *dy_n = dy_ptr + n * C_out * out_HW;
-    float *dx_n = dx_ptr + n * C_in * HW;
+  const int64_t num_chunks = std::min<int64_t>(N, 8);
+  std::vector<float> dw_chunks(num_chunks * C_out * K, 0.0f);
+#pragma omp parallel for if (num_chunks >= 2)
+  for (int64_t chunk = 0; chunk < num_chunks; ++chunk) {
+    const int64_t n_begin = (N * chunk) / num_chunks;
+    const int64_t n_end = (N * (chunk + 1)) / num_chunks;
+    std::vector<float> col_buf(C_in * kH * kW * out_HW);
+    std::vector<float> dcol_buf(C_in * kH * kW * out_HW);
+    float *dw_local = dw_chunks.data() + chunk * C_out * K;
+    for (int64_t n = n_begin; n < n_end; ++n) {
+      const float *x_n = x_ptr + n * C_in * HW;
+      const float *dy_n = dy_ptr + n * C_out * out_HW;
+      float *dx_n = dx_ptr + n * C_in * HW;
 
-    Im2ColCpu(x_n, C_in, H, W, kH, kW, pH, pW, sH, sW, dH, dW, out_H, out_W,
-              col_buf.data());
-    for (int64_t g = 0; g < groups; ++g) {
-      Eigen::Map<const RowMajorMatrix> w_g(w_ptr + g * C_out_g * K, C_out_g, K);
-      Eigen::Map<const RowMajorMatrix> dy_g(dy_n + g * C_out_g * out_HW,
-                                            C_out_g, out_HW);
-      Eigen::Map<const RowMajorMatrix> col_g(col_buf.data() + g * K * out_HW, K,
-                                             out_HW);
-      Eigen::Map<RowMajorMatrix> dw_g(dw_ptr + g * C_out_g * K, C_out_g, K);
-      Eigen::Map<RowMajorMatrix> dcol_g(dcol_buf.data() + g * K * out_HW, K,
-                                        out_HW);
+      Im2ColCpu(x_n, C_in, H, W, kH, kW, pH, pW, sH, sW, dH, dW, out_H, out_W,
+                col_buf.data());
+      for (int64_t g = 0; g < groups; ++g) {
+        Eigen::Map<const RowMajorMatrix> w_g(w_ptr + g * C_out_g * K, C_out_g,
+                                             K);
+        Eigen::Map<const RowMajorMatrix> dy_g(dy_n + g * C_out_g * out_HW,
+                                              C_out_g, out_HW);
+        Eigen::Map<const RowMajorMatrix> col_g(col_buf.data() + g * K * out_HW,
+                                               K, out_HW);
+        Eigen::Map<RowMajorMatrix> dw_g(dw_local + g * C_out_g * K, C_out_g, K);
+        Eigen::Map<RowMajorMatrix> dcol_g(dcol_buf.data() + g * K * out_HW, K,
+                                          out_HW);
 
-      dw_g.noalias() += dy_g * col_g.transpose();
-      dcol_g.noalias() = w_g.transpose() * dy_g;
+        dw_g.noalias() += dy_g * col_g.transpose();
+        dcol_g.noalias() = w_g.transpose() * dy_g;
+      }
+      Col2ImCpu(dcol_buf.data(), C_in, H, W, kH, kW, pH, pW, sH, sW, dH, dW,
+                out_H, out_W, dx_n);
     }
-    Col2ImCpu(dcol_buf.data(), C_in, H, W, kH, kW, pH, pW, sH, sW, dH, dW,
-              out_H, out_W, dx_n);
   }
-  return {grad_input, grad_weight, grad_bias};
+  for (int64_t chunk = 0; chunk < num_chunks; ++chunk) {
+    const float *dw_local = dw_chunks.data() + chunk * C_out * K;
+    for (int64_t i = 0; i < C_out * K; ++i) {
+      dw_ptr[i] += dw_local[i];
+    }
+  }
+  return wrap_grads(grad_input, grad_weight, grad_bias);
 }
 
 }  // namespace infini_train::kernels::cpu
