@@ -229,16 +229,23 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input_arg,
   float *dw_ptr = static_cast<float *>(grad_weight->DataPtr());
   float *db_ptr = static_cast<float *>(grad_bias->DataPtr());
 
-  auto mask_dy = [&](float x_val, float dy_val, float scale,
-                     float shift) -> float {
+  using QuantizeFn = float (*)(float);
+  QuantizeFn quantize_fn = nullptr;
+  if (activation != 0 && orig_dtype != DataType::kFLOAT32) {
+    core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+        orig_dtype,
+        [&]<typename T>() { quantize_fn = &QuantizeToInputFloat<T>; },
+        "CPU BatchNorm2dMaskQuantize");
+  }
+
+  auto mask_dy = [activation, quantize_fn](float x_val, float dy_val,
+                                           float scale, float shift) -> float {
     if (activation == 0) {
       return dy_val;
     }
     float z = x_val * scale + shift;
-    if (orig_dtype != DataType::kFLOAT32) {
-      core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
-          orig_dtype, [&]<typename T>() { z = QuantizeToInputFloat<T>(z); },
-          "CPU BatchNorm2dMaskQuantize");
+    if (quantize_fn != nullptr) {
+      z = quantize_fn(z);
     }
     if (activation == 1) {
       return z > 0.0f ? dy_val : 0.0f;

@@ -5,6 +5,7 @@
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
@@ -13,13 +14,14 @@
 
 namespace infini_train::kernels::cuda {
 
-template <typename T>
-__global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
-                                     T *tensor_ptr, size_t num_elements) {
+template <typename GradT, typename DstT>
+__global__ void AccumulateGradKernel(const GradT *grad_ptr, float rate,
+                                     DstT *tensor_ptr, size_t num_elements) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < num_elements) {
-    tensor_ptr[idx] +=
-        common::cuda::Mul(grad_ptr[idx], common::cuda::Cast<T>(rate));
+    const float cur = common::cuda::Cast<float>(tensor_ptr[idx]);
+    const float g = common::cuda::Cast<float>(grad_ptr[idx]);
+    tensor_ptr[idx] = common::cuda::Cast<DstT>(cur + rate * g);
   }
 }
 
@@ -38,14 +40,31 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
               ->GetStream(device))
           ->cuda_stream();
 
-  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-      gradient->Dtype(),
-      [=]<typename T>() {
-        AccumulateGradKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<const T *>(gradient->DataPtr()), rate,
-            static_cast<T *>(tensor->DataPtr()), num_elements);
-      },
-      "CUDA AccumulateGrad");
+  if (gradient->Dtype() == tensor->Dtype()) {
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        tensor->Dtype(),
+        [=]<typename DstT>() {
+          AccumulateGradKernel<DstT, DstT>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<const DstT *>(gradient->DataPtr()), rate,
+                  static_cast<DstT *>(tensor->DataPtr()), num_elements);
+        },
+        "CUDA AccumulateGrad");
+  } else {
+    auto grad_f32 =
+        gradient->Dtype() == DataType::kFLOAT32
+            ? gradient
+            : std::make_shared<Tensor>(gradient->To(DataType::kFLOAT32));
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        tensor->Dtype(),
+        [=]<typename DstT>() {
+          AccumulateGradKernel<float, DstT>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<const float *>(grad_f32->DataPtr()), rate,
+                  static_cast<DstT *>(tensor->DataPtr()), num_elements);
+        },
+        "CUDA AccumulateGradMixed");
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -112,10 +131,10 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
       "CUDA AdamAccumulateGrad");
   CUDA_CHECK(cudaGetLastError());
 }
-template <typename T>
-__global__ void SGDAccumulateGradKernel(const T *__restrict__ grad_data,
-                                        T *__restrict__ param_data,
-                                        T *__restrict__ vel_data,
+template <typename GradT, typename ParamT>
+__global__ void SGDAccumulateGradKernel(const GradT *__restrict__ grad_data,
+                                        ParamT *__restrict__ param_data,
+                                        ParamT *__restrict__ vel_data,
                                         size_t num_elements,
                                         float learning_rate, float momentum,
                                         float dampening, float weight_decay,
@@ -132,10 +151,10 @@ __global__ void SGDAccumulateGradKernel(const T *__restrict__ grad_data,
                     ? g
                     : (momentum * common::cuda::Cast<float>(vel_data[idx]) +
                        (1.0f - dampening) * g);
-      vel_data[idx] = common::cuda::Cast<T>(b);
+      vel_data[idx] = common::cuda::Cast<ParamT>(b);
       g = nesterov ? (g + momentum * b) : b;
     }
-    param_data[idx] = common::cuda::Cast<T>(p - learning_rate * g);
+    param_data[idx] = common::cuda::Cast<ParamT>(p - learning_rate * g);
   }
 }
 
@@ -148,7 +167,7 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   int threads_per_block = 256;
   int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
 
-  auto device = grad->GetDevice();
+  auto device = param->GetDevice();
   core::DeviceGuard guard(device);
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -156,18 +175,40 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
               ->GetStream(device))
           ->cuda_stream();
 
-  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-      grad->Dtype(),
-      [=]<typename T>() {
-        SGDAccumulateGradKernel<<<num_blocks, threads_per_block, 0,
-                                  cuda_stream>>>(
-            static_cast<const T *>(grad->DataPtr()),
-            static_cast<T *>(param->DataPtr()),
-            velocity ? static_cast<T *>(velocity->DataPtr()) : nullptr,
-            num_elements, learning_rate, momentum, dampening, weight_decay,
-            nesterov, t);
-      },
-      "CUDA SGDAccumulateGrad");
+  if (grad->Dtype() == param->Dtype() &&
+      (!velocity || velocity->Dtype() == param->Dtype())) {
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        param->Dtype(),
+        [=]<typename ParamT>() {
+          SGDAccumulateGradKernel<ParamT, ParamT>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<const ParamT *>(grad->DataPtr()),
+                  static_cast<ParamT *>(param->DataPtr()),
+                  velocity ? static_cast<ParamT *>(velocity->DataPtr())
+                           : nullptr,
+                  num_elements, learning_rate, momentum, dampening,
+                  weight_decay, nesterov, t);
+        },
+        "CUDA SGDAccumulateGrad");
+  } else {
+    auto grad_f32 =
+        grad->Dtype() == DataType::kFLOAT32
+            ? grad
+            : std::make_shared<Tensor>(grad->To(DataType::kFLOAT32));
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        param->Dtype(),
+        [=]<typename ParamT>() {
+          SGDAccumulateGradKernel<float, ParamT>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<const float *>(grad_f32->DataPtr()),
+                  static_cast<ParamT *>(param->DataPtr()),
+                  velocity ? static_cast<ParamT *>(velocity->DataPtr())
+                           : nullptr,
+                  num_elements, learning_rate, momentum, dampening,
+                  weight_decay, nesterov, t);
+        },
+        "CUDA SGDAccumulateGradMixed");
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

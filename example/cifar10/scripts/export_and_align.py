@@ -336,6 +336,7 @@ def align_operators(
     conv_specs = [
         ("conv2d_3x3_s1_p1", 8, 16, 3, 1, 1, 1, 1, 1),
         ("conv2d_3x3_winograd", 16, 32, 3, 1, 1, 1, 1, 1),
+        ("conv2d_3x3_winograd_64", 64, 64, 3, 1, 1, 1, 1, 0),
         ("conv2d_3x3_s2_p1", 16, 32, 3, 2, 1, 1, 1, 0),
         ("conv2d_1x1_pw", 16, 32, 1, 1, 0, 1, 1, 1),
         ("conv2d_groups2", 8, 16, 3, 1, 1, 1, 2, 0),
@@ -402,6 +403,72 @@ def align_operators(
                     "dw": m_dw,
                 }
             )
+
+    if device == "cuda":
+        for wname, cin, cout, bias in [
+            ("conv2d_winograd_amp_16_32", 16, 32, 1),
+            ("conv2d_winograd_amp_64_64", 64, 64, 0),
+        ]:
+            for amp_dt in ["float16", "bfloat16"]:
+                pt_dt = torch.float16 if amp_dt == "float16" else torch.bfloat16
+                case_dir = os.path.join(tmp_root, f"{device}_{wname}_{amp_dt}")
+                os.makedirs(case_dir, exist_ok=True)
+                conv = nn.Conv2d(cin, cout, 3, 1, 1, 1, 1, bias=bool(bias)).to(device)
+                x = torch.randn(128, cin, 32, 32, device=device, requires_grad=True)
+                with torch.amp.autocast("cuda", dtype=pt_dt):
+                    y = conv(x)
+                gy_f32 = torch.randn(128, cout, 32, 32, device=device)
+                gy = gy_f32.to(pt_dt)
+                y.backward(gy)
+
+                inp = {"x": x, "weight": conv.weight, "grad_y": gy.float()}
+                if bias:
+                    inp["bias"] = conv.bias
+                save_itvt(os.path.join(case_dir, "input.bin"), inp)
+                write_manifest(
+                    os.path.join(case_dir, "manifest.txt"),
+                    {
+                        "mode": "op",
+                        "op": "conv2d",
+                        "in_ch": cin,
+                        "out_ch": cout,
+                        "k": 3,
+                        "s": 1,
+                        "p": 1,
+                        "d": 1,
+                        "groups": 1,
+                        "bias": bias,
+                        "amp_dtype": amp_dt,
+                    },
+                )
+                run_infinitrain_align(binary, config_path, device, case_dir)
+                out = read_itvt(os.path.join(case_dir, "out.bin"))
+                m_y = compute_metrics(out["y"], y.detach().float().cpu().numpy())
+                m_dx = compute_metrics(out["dx"], x.grad.detach().float().cpu().numpy())
+                m_dw = compute_metrics(
+                    out["d_weight"],
+                    conv.weight.grad.detach().float().cpu().numpy(),
+                )
+                tol = 2e-2 if amp_dt == "float16" else 3e-2
+                assert m_y["rel_l2"] <= tol, f"{wname} {amp_dt} y: {m_y}"
+                assert m_dx["rel_l2"] <= tol, f"{wname} {amp_dt} dx: {m_dx}"
+                assert m_dw["rel_l2"] <= tol, f"{wname} {amp_dt} dw: {m_dw}"
+                if bias:
+                    m_db = compute_metrics(
+                        out["d_bias"],
+                        conv.bias.grad.detach().float().cpu().numpy(),
+                    )
+                    assert m_db["rel_l2"] <= tol, f"{wname} {amp_dt} db: {m_db}"
+                results.append(
+                    {
+                        "suite": "op_winograd_amp",
+                        "name": f"{wname}_{amp_dt}",
+                        "device": device,
+                        "y": m_y,
+                        "dx": m_dx,
+                        "dw": m_dw,
+                    }
+                )
 
     # 2. BatchNorm2d train & eval across bs/res
     for training in [True, False]:

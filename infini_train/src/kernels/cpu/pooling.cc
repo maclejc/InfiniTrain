@@ -44,10 +44,18 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
   const int64_t W = dims[3];
   const int64_t kH = kernel_size[0];
   const int64_t kW = kernel_size[1];
-  const int64_t sH = stride[0];
-  const int64_t sW = stride[1];
+  const int64_t sH = stride[0] > 0 ? stride[0] : kH;
+  const int64_t sW = stride[1] > 0 ? stride[1] : kW;
   const int64_t pH = padding[0];
   const int64_t pW = padding[1];
+  CHECK_GT(kH, 0);
+  CHECK_GT(kW, 0);
+  CHECK_GT(sH, 0);
+  CHECK_GT(sW, 0);
+  CHECK_GE(pH, 0);
+  CHECK_GE(pW, 0);
+  CHECK_LE(pH, kH / 2) << "pad should be at most half of kernel height";
+  CHECK_LE(pW, kW / 2) << "pad should be at most half of kernel width";
 
   const int64_t out_H = (H + 2 * pH - kH) / sH + 1;
   const int64_t out_W = (W + 2 * pW - kW) / sW + 1;

@@ -243,13 +243,13 @@ __global__ void ReLU6BackwardKernel(const T *__restrict__ saved,
 
 std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
   const size_t numel = input->NumElements();
-  auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
-                                         input->GetDevice());
+  const auto device = input->GetDevice();
+  core::DeviceGuard guard(device);
+  auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(), device);
   if (numel == 0) {
     return output;
   }
 
-  const auto device = input->GetDevice();
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -280,6 +280,7 @@ std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
           }
         },
         "CUDA ReLUForwardVec128");
+    CUDA_CHECK(cudaGetLastError());
     return output;
   }
 
@@ -292,6 +293,7 @@ std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
             static_cast<T *>(output->DataPtr()), numel);
       },
       "CUDA ReLUForward");
+  CUDA_CHECK(cudaGetLastError());
   return output;
 }
 
@@ -299,13 +301,14 @@ std::shared_ptr<Tensor> ReLUBackward(
     const std::shared_ptr<Tensor> &saved,
     const std::shared_ptr<Tensor> &grad_output) {
   const size_t numel = saved->NumElements();
-  auto grad_input = std::make_shared<Tensor>(
-      saved->Dims(), grad_output->Dtype(), saved->GetDevice());
+  const auto device = saved->GetDevice();
+  core::DeviceGuard guard(device);
+  auto grad_input =
+      std::make_shared<Tensor>(saved->Dims(), grad_output->Dtype(), device);
   if (numel == 0) {
     return grad_input;
   }
 
-  const auto device = saved->GetDevice();
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -338,6 +341,7 @@ std::shared_ptr<Tensor> ReLUBackward(
           }
         },
         "CUDA ReLUBackwardVec128");
+    CUDA_CHECK(cudaGetLastError());
     return grad_input;
   }
 
@@ -351,18 +355,19 @@ std::shared_ptr<Tensor> ReLUBackward(
             static_cast<T *>(grad_input->DataPtr()), numel);
       },
       "CUDA ReLUBackward");
+  CUDA_CHECK(cudaGetLastError());
   return grad_input;
 }
 
 std::shared_ptr<Tensor> ReLU6Forward(const std::shared_ptr<Tensor> &input) {
   const size_t numel = input->NumElements();
-  auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
-                                         input->GetDevice());
+  const auto device = input->GetDevice();
+  core::DeviceGuard guard(device);
+  auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(), device);
   if (numel == 0) {
     return output;
   }
 
-  const auto device = input->GetDevice();
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -393,6 +398,7 @@ std::shared_ptr<Tensor> ReLU6Forward(const std::shared_ptr<Tensor> &input) {
           }
         },
         "CUDA ReLU6ForwardVec128");
+    CUDA_CHECK(cudaGetLastError());
     return output;
   }
 
@@ -405,6 +411,7 @@ std::shared_ptr<Tensor> ReLU6Forward(const std::shared_ptr<Tensor> &input) {
             static_cast<T *>(output->DataPtr()), numel);
       },
       "CUDA ReLU6Forward");
+  CUDA_CHECK(cudaGetLastError());
   return output;
 }
 
@@ -412,13 +419,14 @@ std::shared_ptr<Tensor> ReLU6Backward(
     const std::shared_ptr<Tensor> &saved,
     const std::shared_ptr<Tensor> &grad_output) {
   const size_t numel = saved->NumElements();
-  auto grad_input = std::make_shared<Tensor>(
-      saved->Dims(), grad_output->Dtype(), saved->GetDevice());
+  const auto device = saved->GetDevice();
+  core::DeviceGuard guard(device);
+  auto grad_input =
+      std::make_shared<Tensor>(saved->Dims(), grad_output->Dtype(), device);
   if (numel == 0) {
     return grad_input;
   }
 
-  const auto device = saved->GetDevice();
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -451,6 +459,7 @@ std::shared_ptr<Tensor> ReLU6Backward(
           }
         },
         "CUDA ReLU6BackwardVec128");
+    CUDA_CHECK(cudaGetLastError());
     return grad_input;
   }
 
@@ -464,6 +473,7 @@ std::shared_ptr<Tensor> ReLU6Backward(
             static_cast<T *>(grad_input->DataPtr()), numel);
       },
       "CUDA ReLU6Backward");
+  CUDA_CHECK(cudaGetLastError());
   return grad_input;
 }
 

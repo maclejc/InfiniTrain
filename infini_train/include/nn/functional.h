@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -155,6 +156,34 @@ std::shared_ptr<Tensor> Sigmoid(const std::shared_ptr<Tensor> &input);
 std::shared_ptr<Tensor> ReLU(const std::shared_ptr<Tensor> &input);
 
 std::shared_ptr<Tensor> ReLU6(const std::shared_ptr<Tensor> &input);
+
+std::shared_ptr<Tensor> Conv2d(const std::shared_ptr<Tensor> &input,
+                               const std::shared_ptr<Tensor> &weight,
+                               const std::shared_ptr<Tensor> &bias = nullptr,
+                               std::array<int64_t, 2> stride = {1, 1},
+                               std::array<int64_t, 2> padding = {0, 0},
+                               std::array<int64_t, 2> dilation = {1, 1},
+                               int64_t groups = 1);
+
+std::shared_ptr<Tensor> BatchNorm2d(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &weight = nullptr,
+    const std::shared_ptr<Tensor> &bias = nullptr, bool training = false,
+    float momentum = 0.1f, float eps = 1e-5f,
+    const std::shared_ptr<Tensor> &num_batches_tracked = nullptr);
+
+std::shared_ptr<Tensor> MaxPool2d(const std::shared_ptr<Tensor> &input,
+                                  std::array<int64_t, 2> kernel_size,
+                                  std::array<int64_t, 2> stride = {-1, -1},
+                                  std::array<int64_t, 2> padding = {0, 0});
+
+std::shared_ptr<Tensor> AdaptiveAvgPool2d(const std::shared_ptr<Tensor> &input,
+                                          std::array<int64_t, 2> output_size);
+
+std::shared_ptr<Tensor> Flatten(const std::shared_ptr<Tensor> &input,
+                                int64_t start_dim = 1, int64_t end_dim = -1);
 
 // Applies the softmax function along the specified dimension.
 //

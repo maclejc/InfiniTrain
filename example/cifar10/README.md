@@ -1,6 +1,6 @@
 # InfiniTrain CIFAR-10 Vision Training & PyTorch Alignment
 
-This directory provides end-to-end convolutional vision model training (`ResNet-18` and `MobileNetV2`), PyTorch numerical alignment, checkpointing, native `.safetensors` / `.ckpt` weight import & export, `BF16` and `FP16 + GradScaler` mixed-precision Tensor Core training, and 2-GPU DistributedDataParallel (DDP) support on InfiniTrain.
+This directory provides end-to-end convolutional vision model training (`ResNet-18` and `MobileNetV2`), PyTorch numerical alignment, stateless functional vision APIs (`nn::function::{Conv2d, BatchNorm2d, MaxPool2d, AdaptiveAvgPool2d, Flatten}`), checkpointing, native `.safetensors` / `.ckpt` / `.bin` weight import & export, `BF16` and `FP16 + GradScaler` mixed-precision Tensor Core training, and 2-GPU DistributedDataParallel (DDP) support (with automatic BN buffer synchronization and unwrapped `StateDict` export) on InfiniTrain.
 
 ## 1. Environment & Build
 
@@ -103,7 +103,7 @@ Both C++ (`example/cifar10/models.{h,cc}`) and Python (`example/cifar10/scripts/
 ## 5. PyTorch Numerical Alignment, Weight Export & Kernel Comparison
 
 ```bash
-# Full CPU & CUDA numerical alignment suite vs PyTorch (164 assertions, TF32 disabled)
+# Full CPU & CUDA numerical alignment suite vs PyTorch (177 assertions, TF32 disabled)
 python3 example/cifar10/scripts/export_and_align.py --align --devices cpu cuda
 
 # Export PyTorch weights into standard .safetensors (or native .ckpt / .bin) and evaluate
@@ -111,7 +111,7 @@ python3 example/cifar10/scripts/export_and_align.py --model=resnet18 --export_we
 ./build/cuda/cifar10 --model=resnet18 --device=cuda --eval_only --load=/tmp/resnet18.safetensors \
   --data_dir=data/cifar10 --config_path=example/cifar10/model_config.json
 
-# Compare 5-tier CUDA Conv2d kernels (naive / strided_gemm / gemm / default winograd / optional -DUSE_CUDNN=ON cudnn)
+# Compare 5-tier CUDA Conv2d kernels (naive / strided_gemm / gemm / default winograd+1x1 / optional -DUSE_CUDNN=ON cudnn)
 INFINITRAIN_CONV2D_ALGO=naive        ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=5
 INFINITRAIN_CONV2D_ALGO=strided_gemm ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
 INFINITRAIN_CONV2D_ALGO=gemm         ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20
@@ -133,9 +133,11 @@ python3 example/cifar10/scripts/export_and_align.py --config example/cifar10/mod
   --data_dir data/cifar10 --train_pytorch --model=mobilenet_v2 --dtype=float16 --epochs=20 --batch_size=128
 ```
 
+> **Note on Phase 2 Kernel & DDP Upgrades**: `Conv2d` (`auto` / `winograd`) uses tile-chunked `Winograd F(2x2, 3x3)` for both backward data (`dX`) and backward weight (`dW`) plus zero-transpose strided batched GEMMs for `1x1` convolutions (`N > 1, out_HW >= 256`); low-precision (`FP16`/`BF16`) `Conv2dBackward` accumulates `grad_weight`/`grad_bias` directly in `FP32`; `BatchNorm2d` uses `FP32` inner-loop accumulators with flattened 128-bit `Pack128` vectorization across both `splits == 1` and `splits > 1`; `optimizers::SGD` handles low-precision (`BF16`/`FP16`) parameters on both CPU and CUDA; and DDP training synchronizes `BatchNorm2d` floating-point buffers across ranks before evaluation and checkpoint export (`raw_model->StateDict()`).
+
 ## 6. Turnkey Full-Suite Reproduction & Summary (`2 × RTX 5090` / Multi-GPU / Single-GPU)
 
-Run the turnkey end-to-end suite script from the repository root to execute CPU/CUDA/PROFILE builds, CTest, 164-item PyTorch alignment, `32x32` & `224x224` benchmarks, 8-stage Waterfall ablation, steady-state operator profiling, 2-GPU NCCL DDP scaling (with automatic `nvidia-nccl-cu12` / `NCCL_P2P_DIRECT_DISABLE=1` probe and `OMP_NUM_THREADS=16` cap), 20-epoch training + resume + PyTorch baselines, and Markdown table aggregation:
+Run the turnkey end-to-end suite script from the repository root to execute CPU/CUDA/PROFILE builds, CTest, 177-item PyTorch alignment, `32x32` & `224x224` benchmarks, 8-stage Waterfall ablation, steady-state operator profiling, 2-GPU NCCL DDP scaling (with automatic `nvidia-nccl-cu12` / `NCCL_P2P_DIRECT_DISABLE=1` probe and `OMP_NUM_THREADS=16` cap), 20-epoch training + resume + PyTorch baselines, and Markdown table aggregation:
 
 ```bash
 # Default: CUDA_ARCH=120, EPOCHS=20, OUT_DIR=./results_5090

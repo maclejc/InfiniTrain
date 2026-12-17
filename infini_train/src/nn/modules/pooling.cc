@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/pooling.h"
 
 #include <memory>
+#include <ostream>
 #include <vector>
 
 #include "glog/logging.h"
@@ -20,7 +21,8 @@ MaxPool2d::MaxPool2d(std::array<int64_t, 2> kernel_size,
                      std::array<int64_t, 2> padding)
     : CloneableModule(kType),
       kernel_size_(kernel_size),
-      stride_(stride),
+      stride_({stride[0] > 0 ? stride[0] : kernel_size[0],
+               stride[1] > 0 ? stride[1] : kernel_size[1]}),
       padding_(padding) {
   CHECK_GT(kernel_size_[0], 0);
   CHECK_GT(kernel_size_[1], 0);
@@ -28,6 +30,10 @@ MaxPool2d::MaxPool2d(std::array<int64_t, 2> kernel_size,
   CHECK_GT(stride_[1], 0);
   CHECK_GE(padding_[0], 0);
   CHECK_GE(padding_[1], 0);
+  CHECK_LE(padding_[0], kernel_size_[0] / 2)
+      << "pad should be at most half of effective kernel size";
+  CHECK_LE(padding_[1], kernel_size_[1] / 2)
+      << "pad should be at most half of effective kernel size";
 }
 
 std::vector<std::shared_ptr<Tensor>> MaxPool2d::Forward(

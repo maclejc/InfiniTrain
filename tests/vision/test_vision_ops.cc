@@ -1,6 +1,7 @@
+#include <array>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
 #include <limits>
@@ -17,8 +18,10 @@
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/grad_scaler.h"
 #include "infini_train/include/lr_scheduler.h"
+#include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/container.h"
 #include "infini_train/include/nn/modules/conv.h"
@@ -666,6 +669,271 @@ TEST_P(VisionOpsTest, GradScalerUnscaleAndOverflowStep) {
   scaler.Update();
   test::ExpectTensorNear(param, {0.9f, -1.8f}, 1e-6f);
   EXPECT_FLOAT_EQ(scaler.get_scale(), 32768.0f);
+}
+
+TEST_P(VisionOpsTest, FunctionalVisionOps) {
+  const auto dev = GetDevice();
+  auto to_f32_vec = [](const std::shared_ptr<Tensor> &t) {
+    auto cpu = std::make_shared<Tensor>(t->To(Device()));
+    auto cpu_f32 = cpu->To(DataType::kFLOAT32);
+    const auto *ptr = static_cast<const float *>(cpu_f32.DataPtr());
+    return std::vector<float>(ptr, ptr + cpu_f32.NumElements());
+  };
+
+  // 1. Conv2d functional vs nn::Conv2d module
+  {
+    nn::Conv2d conv_mod(2, 3, 3, 1, 1, 1, 1, true, dev);
+    std::vector<float> x_vals(2 * 2 * 5 * 5);
+    for (size_t i = 0; i < x_vals.size(); ++i) {
+      x_vals[i] = static_cast<float>((static_cast<int>(i) % 11) - 5) * 0.1f;
+    }
+    auto x_m = MakeTensor({2, 2, 5, 5}, x_vals, dev, true);
+    auto x_f = MakeTensor({2, 2, 5, 5}, x_vals, dev, true);
+    auto w_f = std::make_shared<Tensor>(*conv_mod.parameter("weight"));
+    w_f->set_requires_grad(true);
+    auto b_f = std::make_shared<Tensor>(*conv_mod.parameter("bias"));
+    b_f->set_requires_grad(true);
+
+    auto y_m = conv_mod.Forward({x_m})[0];
+    auto y_f = nn::function::Conv2d(x_f, w_f, b_f, {1, 1}, {1, 1}, {1, 1}, 1);
+    EXPECT_EQ(y_f->Dims(), y_m->Dims());
+    test::ExpectTensorNear(y_f, to_f32_vec(y_m), 1e-5f);
+
+    std::vector<float> gy_vals(y_m->NumElements(), 0.25f);
+    BackwardWeighted(y_m, gy_vals);
+    BackwardWeighted(y_f, gy_vals);
+    test::ExpectTensorNear(x_f->grad(), to_f32_vec(x_m->grad()), 1e-4f);
+    test::ExpectTensorNear(
+        w_f->grad(), to_f32_vec(conv_mod.parameter("weight")->grad()), 1e-4f);
+    test::ExpectTensorNear(
+        b_f->grad(), to_f32_vec(conv_mod.parameter("bias")->grad()), 1e-4f);
+  }
+
+  // 2. BatchNorm2d functional vs nn::BatchNorm2d module
+  {
+    nn::BatchNorm2d bn_mod(2, 1e-5f, 0.1f, dev, true, true);
+    bn_mod.Train(true);
+    auto rm_f = std::make_shared<Tensor>(*bn_mod.buffer("running_mean"));
+    auto rv_f = std::make_shared<Tensor>(*bn_mod.buffer("running_var"));
+    auto nbt_f =
+        std::make_shared<Tensor>(*bn_mod.buffer("num_batches_tracked"));
+    auto w_f = std::make_shared<Tensor>(*bn_mod.parameter("weight"));
+    w_f->set_requires_grad(true);
+    auto b_f = std::make_shared<Tensor>(*bn_mod.parameter("bias"));
+    b_f->set_requires_grad(true);
+
+    const std::vector<float> x_vals = {-1.0f, 0.5f,  1.5f,   2.0f, -0.5f, 1.0f,
+                                       2.5f,  3.0f,  0.25f,  0.5f, -1.5f, 2.0f,
+                                       1.25f, -0.5f, -0.75f, 1.5f};
+    auto x_m = MakeTensor({2, 2, 2, 2}, x_vals, dev, true);
+    auto x_f = MakeTensor({2, 2, 2, 2}, x_vals, dev, true);
+
+    auto y_m = bn_mod.Forward({x_m})[0];
+    auto y_f = nn::function::BatchNorm2d(x_f, rm_f, rv_f, w_f, b_f, true, 0.1f,
+                                         1e-5f, nbt_f);
+    test::ExpectTensorNear(y_f, to_f32_vec(y_m), 1e-5f);
+    test::ExpectTensorNear(rm_f, to_f32_vec(bn_mod.buffer("running_mean")),
+                           1e-5f);
+    test::ExpectTensorNear(rv_f, to_f32_vec(bn_mod.buffer("running_var")),
+                           1e-5f);
+
+    BackwardOnes(y_m);
+    BackwardOnes(y_f);
+    test::ExpectTensorNear(x_f->grad(), to_f32_vec(x_m->grad()), 1e-4f);
+    test::ExpectTensorNear(
+        w_f->grad(), to_f32_vec(bn_mod.parameter("weight")->grad()), 1e-4f);
+    test::ExpectTensorNear(b_f->grad(),
+                           to_f32_vec(bn_mod.parameter("bias")->grad()), 1e-4f);
+  }
+
+  // 3. MaxPool2d (default stride = kernel_size), AdaptiveAvgPool2d, Flatten
+  {
+    std::vector<float> x_vals(1 * 2 * 4 * 4);
+    for (size_t i = 0; i < x_vals.size(); ++i) {
+      x_vals[i] = static_cast<float>(i) * 0.25f - 2.0f;
+    }
+    auto x = MakeTensor({1, 2, 4, 4}, x_vals, dev, true);
+    auto p1 = nn::function::MaxPool2d(x, {2, 2});
+    EXPECT_EQ(p1->Dims(), (std::vector<int64_t>{1, 2, 2, 2}));
+    auto p2 = nn::function::AdaptiveAvgPool2d(p1, {1, 1});
+    EXPECT_EQ(p2->Dims(), (std::vector<int64_t>{1, 2, 1, 1}));
+    auto f = nn::function::Flatten(p2, 1, -1);
+    EXPECT_EQ(f->Dims(), (std::vector<int64_t>{1, 2}));
+
+    nn::MaxPool2d mp_mod(2);
+    nn::AdaptiveAvgPool2d ap_mod(1);
+    nn::Flatten fl_mod(1, -1);
+    auto x_ref = MakeTensor({1, 2, 4, 4}, x_vals, dev, true);
+    auto ref = fl_mod.Forward(ap_mod.Forward(mp_mod.Forward({x_ref})))[0];
+    test::ExpectTensorNear(f, to_f32_vec(ref), 1e-5f);
+
+    BackwardOnes(f);
+    BackwardOnes(ref);
+    test::ExpectTensorNear(x->grad(), to_f32_vec(x_ref->grad()), 1e-5f);
+  }
+}
+
+TEST_P(VisionOpsTest, LowPrecisionSgdMomentumNesterov) {
+  const auto dev = GetDevice();
+  constexpr float kLr = 0.1f;
+  constexpr float kMomentum = 0.9f;
+  constexpr float kWeightDecay = 5e-4f;
+
+  for (const DataType dt : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    const float tol = (dt == DataType::kBFLOAT16) ? 3e-2f : 5e-3f;
+    const std::vector<float> init_w = {1.5f, -2.0f, 0.25f, 4.0f};
+    const std::vector<float> g_vals = {0.5f, -1.25f, 0.75f, 2.0f};
+
+    for (const bool mixed_f32_grad : {false, true}) {
+      auto w_f32 = MakeTensor({4}, init_w, dev, true);
+      auto w = std::make_shared<Tensor>(w_f32->To(dt));
+      w->set_requires_grad(true);
+
+      optimizers::SGD opt({w}, kLr, kMomentum, 0.0f, kWeightDecay, true);
+      auto direct_vel = std::make_shared<Tensor>(w->Dims(), dt, dev);
+      direct_vel->Fill(0.0f);
+
+      std::vector<float> ref_w = init_w;
+      std::vector<float> ref_buf(4, 0.0f);
+      for (int step = 0; step < 3; ++step) {
+        auto grad_f32 = MakeTensor({4}, g_vals, dev, false);
+        if (!mixed_f32_grad) {
+          w->set_grad(std::make_shared<Tensor>(grad_f32->To(dt)));
+          opt.Step();
+        } else {
+          auto kernel = Dispatcher::Instance().GetKernel(
+              {dev.type(), "SGDAccumulateGrad"});
+          kernel.Call<void>(grad_f32, w, direct_vel, kLr, kMomentum, 0.0f,
+                            kWeightDecay, true, static_cast<int64_t>(step + 1));
+        }
+
+        for (size_t i = 0; i < 4; ++i) {
+          const float g = g_vals[i] + kWeightDecay * ref_w[i];
+          ref_buf[i] = (step == 0) ? g : (kMomentum * ref_buf[i] + g);
+          const float d_p = g + kMomentum * ref_buf[i];
+          ref_w[i] -= kLr * d_p;
+        }
+      }
+
+      auto w_cpu = std::make_shared<Tensor>(w->To(Device()));
+      auto out_cpu = w_cpu->To(DataType::kFLOAT32);
+      const auto *out_ptr = static_cast<const float *>(out_cpu.DataPtr());
+      for (size_t i = 0; i < 4; ++i) {
+        EXPECT_TRUE(std::isfinite(out_ptr[i]));
+        EXPECT_NEAR(out_ptr[i], ref_w[i], tol);
+      }
+    }
+  }
+}
+
+TEST_P(VisionOpsTest, MultiChunkWinogradVsNaiveConv2d) {
+  const auto dev = GetDevice();
+  if (!IsAccelerator()) {
+    GTEST_SKIP() << "Winograd CUDA kernel test runs on accelerator";
+  }
+
+  struct ScopedEnv {
+    std::string key;
+    std::string prev;
+    bool had_prev = false;
+    explicit ScopedEnv(const char *k, const char *val) : key(k) {
+      if (const char *old = std::getenv(k)) {
+        had_prev = true;
+        prev = old;
+      }
+      setenv(k, val, 1);
+    }
+    ~ScopedEnv() {
+      if (had_prev) {
+        setenv(key.c_str(), prev.c_str(), 1);
+      } else {
+        unsetenv(key.c_str());
+      }
+    }
+  };
+
+  constexpr int64_t N = 40;
+  constexpr int64_t C_in = 16;
+  constexpr int64_t C_out = 32;
+  constexpr int64_t H = 32;
+  constexpr int64_t W = 32;
+
+  std::vector<float> x_vals(N * C_in * H * W);
+  for (size_t i = 0; i < x_vals.size(); ++i) {
+    x_vals[i] = std::sin(static_cast<float>(i % 257) * 0.03f) * 0.5f;
+  }
+  std::vector<float> gy_vals(N * C_out * H * W);
+  for (size_t i = 0; i < gy_vals.size(); ++i) {
+    gy_vals[i] = std::cos(static_cast<float>(i % 199) * 0.04f) * 0.25f;
+  }
+
+  auto make_conv = [&]() {
+    auto conv =
+        std::make_shared<nn::Conv2d>(C_in, C_out, 3, 1, 1, 1, 1, true, dev);
+    const int64_t nw = C_out * C_in * 9;
+    std::vector<float> w_vals(nw);
+    for (int64_t i = 0; i < nw; ++i) {
+      w_vals[i] = std::sin(static_cast<float>(i % 97) * 0.05f) * 0.2f;
+    }
+    std::vector<float> b_vals(C_out);
+    for (int64_t i = 0; i < C_out; ++i) {
+      b_vals[i] = static_cast<float>(i) * 0.02f - 0.3f;
+    }
+    conv->mutable_parameter("weight")->get()->CopyFrom(
+        *MakeTensor({C_out, C_in, 3, 3}, w_vals, dev, false));
+    conv->mutable_parameter("bias")->get()->CopyFrom(
+        *MakeTensor({C_out}, b_vals, dev, false));
+    return conv;
+  };
+
+  auto run_algo = [&](const char *algo_name, DataType amp_dt) {
+    ScopedEnv env("INFINITRAIN_CONV2D_ALGO", algo_name);
+    auto conv = make_conv();
+    auto x = MakeTensor({N, C_in, H, W}, x_vals, dev, true);
+    std::shared_ptr<Tensor> y;
+    {
+      AutocastGuard guard(dev.type(), amp_dt);
+      y = conv->Forward({x})[0];
+    }
+    auto gy_f32 = MakeTensor({N, C_out, H, W}, gy_vals, dev, false);
+    auto gy = (amp_dt == DataType::kFLOAT32)
+                  ? gy_f32
+                  : std::make_shared<Tensor>(gy_f32->To(amp_dt));
+    y->Backward(gy);
+    auto to_vec = [](const std::shared_ptr<Tensor> &t) {
+      auto cpu = std::make_shared<Tensor>(t->To(Device()));
+      auto c = cpu->To(DataType::kFLOAT32);
+      const auto *p = static_cast<const float *>(c.DataPtr());
+      return std::vector<float>(p, p + c.NumElements());
+    };
+    return std::array<std::vector<float>, 4>{
+        to_vec(y), to_vec(x->grad()), to_vec(conv->parameter("weight")->grad()),
+        to_vec(conv->parameter("bias")->grad())};
+  };
+
+  for (const DataType amp_dt :
+       {DataType::kFLOAT32, DataType::kFLOAT16, DataType::kBFLOAT16}) {
+    const auto wino = run_algo("winograd", amp_dt);
+    const auto naive = run_algo("naive", amp_dt);
+    const float atol = (amp_dt == DataType::kFLOAT32)
+                           ? 1e-4f
+                           : (amp_dt == DataType::kFLOAT16 ? 2e-2f : 5e-2f);
+    const float rtol = (amp_dt == DataType::kFLOAT32)
+                           ? 1e-4f
+                           : (amp_dt == DataType::kFLOAT16 ? 5e-3f : 1.5e-2f);
+    for (int k = 0; k < 4; ++k) {
+      ASSERT_EQ(wino[k].size(), naive[k].size());
+      for (size_t i = 0; i < wino[k].size(); ++i) {
+        const float tol = atol + rtol * std::abs(naive[k][i]);
+        EXPECT_NEAR(wino[k][i], naive[k][i], tol)
+            << "dt=" << static_cast<int>(amp_dt) << " tensor=" << k
+            << " idx=" << i;
+        if (testing::Test::HasFailure()) {
+          break;
+        }
+      }
+    }
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(VisionOpsTest);

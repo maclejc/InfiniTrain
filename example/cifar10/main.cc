@@ -175,6 +175,31 @@ float ScalarLoss(const std::shared_ptr<Tensor> &loss_tensor) {
   return *static_cast<const float *>(cpu_t.DataPtr());
 }
 
+void SyncDdpBatchNormBuffers(nn::Module &raw_mod,
+                             const parallel::ProcessGroup *ddp_pg) {
+  if (ddp_pg == nullptr) {
+    return;
+  }
+  for (const auto &[_, buf] : raw_mod.NamedBuffers()) {
+    const DataType dt = buf->Dtype();
+    if (dt == DataType::kFLOAT32 || dt == DataType::kFLOAT16 ||
+        dt == DataType::kBFLOAT16) {
+      parallel::comm::AllReduce(buf, parallel::comm::ReduceOpType::kAvg,
+                                ddp_pg);
+    }
+  }
+}
+
+void DdpBarrier(const Device &device, const parallel::ProcessGroup *ddp_pg) {
+  if (ddp_pg == nullptr) {
+    return;
+  }
+  auto barrier = ScalarTensor(0.0f, device);
+  parallel::comm::AllReduce(barrier, parallel::comm::ReduceOpType::kSum,
+                            ddp_pg);
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+}
+
 class AsyncBatchPrefetcher {
  public:
   AsyncBatchPrefetcher(const CIFAR10Dataset &dataset, size_t batch_size,
@@ -427,6 +452,9 @@ int RunAlignMode(const Device &device) {
       const int64_t d = m.count("d") ? std::stoll(m.at("d")) : 1;
       const int64_t groups = std::stoll(m.at("groups"));
       const bool bias = (std::stoi(m.at("bias")) != 0);
+      const DataType amp_dtype = m.count("amp_dtype")
+                                     ? ParseDtype(m.at("amp_dtype"))
+                                     : DataType::kFLOAT32;
       auto conv = std::make_shared<nn::Conv2d>(in_ch, out_ch, k, s, p, d,
                                                groups, bias, device);
       conv->mutable_parameter("weight")->get()->CopyFrom(
@@ -436,7 +464,12 @@ int RunAlignMode(const Device &device) {
             inputs.at("bias")->To(device));
       }
       mod = conv;
-      y = conv->Forward({x})[0];
+      if (amp_dtype != DataType::kFLOAT32) {
+        AutocastGuard guard(device.type(), amp_dtype);
+        y = conv->Forward({x})[0];
+      } else {
+        y = conv->Forward({x})[0];
+      }
     } else if (op == "batchnorm2d" || op == "fused_bn_act") {
       const int64_t c = std::stoll(m.at("in_ch"));
       const bool training = (std::stoi(m.at("training")) != 0);
@@ -940,6 +973,7 @@ void TrainWorker(const parallel::Rank &rank) {
     vision::LoadSafetensors(FLAGS_load, *model, true);
   }
 
+  std::shared_ptr<nn::Module> raw_model = model;
   if (ddp_world_size > 1) {
     auto ddp_config = parallel::DistributedDataParallelConfig{};
     model = std::make_shared<parallel::DistributedDataParallel>(model, rank,
@@ -1302,6 +1336,9 @@ void TrainWorker(const parallel::Rank &rank) {
         static_cast<double>(epoch_samples * ddp_world_size) /
         std::max(epoch_sec, 1e-6);
 
+    if (ddp_world_size > 1 && ddp_pg != nullptr) {
+      SyncDdpBatchNormBuffers(*raw_model, ddp_pg);
+    }
     auto [test_loss, test_acc] = evaluate();
     if (rank.IsMainRank()) {
       LOG(INFO) << std::format(
@@ -1315,15 +1352,15 @@ void TrainWorker(const parallel::Rank &rank) {
     if (!FLAGS_save.empty() && FLAGS_save_epoch == epoch + 1) {
       if (FLAGS_save.ends_with(".bin")) {
         if (rank.IsMainRank()) {
-          vision::SaveNamedTensorsBin(FLAGS_save, model->StateDict());
+          vision::SaveNamedTensorsBin(FLAGS_save, raw_model->StateDict());
         }
       } else if (FLAGS_save.ends_with(".ckpt")) {
         if (rank.IsMainRank()) {
-          Checkpoint::SaveStateDictFile(FLAGS_save, model->StateDict());
+          Checkpoint::SaveStateDictFile(FLAGS_save, raw_model->StateDict());
         }
       } else if (FLAGS_save.ends_with(".safetensors")) {
         if (rank.IsMainRank()) {
-          vision::SaveSafetensors(FLAGS_save, model->StateDict());
+          vision::SaveSafetensors(FLAGS_save, raw_model->StateDict());
         }
       } else {
         const auto ckpt_dir = std::filesystem::path(FLAGS_save) /
@@ -1340,6 +1377,7 @@ void TrainWorker(const parallel::Rank &rank) {
         }
         SaveExtraState(ckpt_dir, epoch + 1, global_step, *train_dataset,
                        ddp_rank);
+        DdpBarrier(device, ddp_pg);
       }
     }
 
@@ -1351,15 +1389,15 @@ void TrainWorker(const parallel::Rank &rank) {
   if (!FLAGS_save.empty() && FLAGS_save_epoch < 0) {
     if (FLAGS_save.ends_with(".bin")) {
       if (rank.IsMainRank()) {
-        vision::SaveNamedTensorsBin(FLAGS_save, model->StateDict());
+        vision::SaveNamedTensorsBin(FLAGS_save, raw_model->StateDict());
       }
     } else if (FLAGS_save.ends_with(".ckpt")) {
       if (rank.IsMainRank()) {
-        Checkpoint::SaveStateDictFile(FLAGS_save, model->StateDict());
+        Checkpoint::SaveStateDictFile(FLAGS_save, raw_model->StateDict());
       }
     } else if (FLAGS_save.ends_with(".safetensors")) {
       if (rank.IsMainRank()) {
-        vision::SaveSafetensors(FLAGS_save, model->StateDict());
+        vision::SaveSafetensors(FLAGS_save, raw_model->StateDict());
       }
     } else {
       TrainerState st{.global_step = global_step,
@@ -1375,6 +1413,7 @@ void TrainWorker(const parallel::Rank &rank) {
       }
       SaveExtraState(FLAGS_save, FLAGS_epochs, global_step, *train_dataset,
                      ddp_rank);
+      DdpBarrier(device, ddp_pg);
     }
   }
 

@@ -80,26 +80,65 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                        const std::shared_ptr<Tensor> &velocity,
                        float learning_rate, float momentum, float dampening,
                        float weight_decay, bool nesterov, int64_t t) {
-  const float *grad_data = static_cast<const float *>(grad->DataPtr());
-  float *param_data = static_cast<float *>(param->DataPtr());
-  float *vel_data =
-      velocity ? static_cast<float *>(velocity->DataPtr()) : nullptr;
   const int64_t numel = static_cast<int64_t>(grad->NumElements());
-
+  if (grad->Dtype() == param->Dtype() &&
+      (!velocity || velocity->Dtype() == param->Dtype())) {
+    core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+        param->Dtype(),
+        [=]<typename T>() {
+          const T *grad_data = static_cast<const T *>(grad->DataPtr());
+          T *param_data = static_cast<T *>(param->DataPtr());
+          T *vel_data =
+              velocity ? static_cast<T *>(velocity->DataPtr()) : nullptr;
 #pragma omp parallel for if (numel >= 4096)
-  for (int64_t idx = 0; idx < numel; ++idx) {
-    float g = grad_data[idx];
-    if (weight_decay != 0.0f) {
-      g += weight_decay * param_data[idx];
-    }
-    if (momentum != 0.0f && vel_data != nullptr) {
-      float b =
-          (t == 1) ? g : (momentum * vel_data[idx] + (1.0f - dampening) * g);
-      vel_data[idx] = b;
-      g = nesterov ? (g + momentum * b) : b;
-    }
-    param_data[idx] -= learning_rate * g;
+          for (int64_t idx = 0; idx < numel; ++idx) {
+            float g = common::cpu::Cast<float>(grad_data[idx]);
+            const float p = common::cpu::Cast<float>(param_data[idx]);
+            if (weight_decay != 0.0f) {
+              g += weight_decay * p;
+            }
+            if (momentum != 0.0f && vel_data != nullptr) {
+              const float v_prev = common::cpu::Cast<float>(vel_data[idx]);
+              const float b =
+                  (t == 1) ? g : (momentum * v_prev + (1.0f - dampening) * g);
+              vel_data[idx] = common::cpu::Cast<T>(b);
+              g = nesterov ? (g + momentum * b) : b;
+            }
+            param_data[idx] = common::cpu::Cast<T>(p - learning_rate * g);
+          }
+        },
+        "CPU SGDAccumulateGrad");
+    return;
   }
+
+  auto grad_f32 = grad->Dtype() == DataType::kFLOAT32
+                      ? grad
+                      : std::make_shared<Tensor>(grad->To(DataType::kFLOAT32));
+  const float *grad_data = static_cast<const float *>(grad_f32->DataPtr());
+  core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+      param->Dtype(),
+      [=]<typename T>() {
+        T *param_data = static_cast<T *>(param->DataPtr());
+        T *vel_data =
+            velocity ? static_cast<T *>(velocity->DataPtr()) : nullptr;
+#pragma omp parallel for if (numel >= 4096)
+        for (int64_t idx = 0; idx < numel; ++idx) {
+          float g = grad_data[idx];
+          const float p = common::cpu::Cast<float>(param_data[idx]);
+          if (weight_decay != 0.0f) {
+            g += weight_decay * p;
+          }
+          if (momentum != 0.0f && vel_data != nullptr) {
+            const float v_prev = common::cpu::Cast<float>(vel_data[idx]);
+            const float b =
+                (t == 1) ? g : (momentum * v_prev + (1.0f - dampening) * g);
+            vel_data[idx] = common::cpu::Cast<T>(b);
+            g = nesterov ? (g + momentum * b) : b;
+          }
+          param_data[idx] = common::cpu::Cast<T>(p - learning_rate * g);
+        }
+      },
+      "CPU SGDAccumulateGradMixed");
 }
 
 void GradUnscaleAndCheckFinite(const std::shared_ptr<Tensor> &grad,

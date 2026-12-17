@@ -1,9 +1,9 @@
 # InfiniTrain 小型视觉模型训练支持技术报告
 
-> 对应赛题：2026 秋季人工智能大赛 · 训练系统赛道 2-2《InfiniTrain 小型视觉模型训练支持》  
+> 对应赛题：2026 秋季启元人工智能大赛 · 训练系统赛道 · 赛题 2-2《InfiniTrain 小型视觉模型训练支持》  
 > 开发分支：`2026-fall-maclejc-T2-2-2`  
-> 目标验收双卡平台：Ubuntu 24.04 + GCC 13.3.0 + CUDA 12.8 (`V12.8.93`, `sm_120`) + **2 × NVIDIA GeForce RTX 5090 (32 GB × 2)** + Driver 610.43.02 + NCCL + PyTorch 2.6.0+nv25.01  
-> 本地开发与验证平台：WSL2 (Linux) + GCC 13.4.0 + CMake 4.5.1 + CUDA 12.8.2 (`sm_120`, NVIDIA GeForce RTX 5060 Laptop GPU 8 GB) + NCCL 2.30.7 + PyTorch 2.11.0+cu128
+> 目标验收双卡平台：Ubuntu 24.04 + GCC 13.3.0 + CUDA 12.8 (`V12.8.93`, `sm_120`) + **2 × NVIDIA GeForce RTX 5090 (32 GB × 2)** + Driver 610.43.02 + NCCL 2.30 + PyTorch 2.6.0+nv25.01 *(Phase 2 最新双卡全量实测)*  
+> 本地开发与验证平台：WSL2 (Linux) + GCC 13.4.0 + CMake 4.5.1 + CUDA 12.8.2 (`sm_120`, NVIDIA GeForce RTX 5060 Laptop GPU 8 GB) + NCCL 2.30.7 + PyTorch 2.11.0+cu128 *(Phase 2 最新全量重测)*
 
 ---
 
@@ -11,7 +11,17 @@
 
 ### 1.1 总体架构与文件组织
 
-本次扩展在不破坏 InfiniTrain 现有 LLM（`gpt2`、`llama3`、`mixtral`、`qwen3`）与 `mnist` 公开接口及回归测试的前提下，为框架补充了完整的二维卷积神经网络前反向算子、训练/推理模式切换、参数与缓冲分离、动量 SGD 与余弦退火调度、端到端 CIFAR-10 训练/断点续训/双卡 DDP 验证能力，以及与 PyTorch 共享单源配置的数值对齐体系：
+本次扩展在不破坏 InfiniTrain 现有 LLM（`gpt2`、`llama3`、`mixtral`、`qwen3`）与 `mnist` 公开接口及回归测试的前提下，为框架补充了完整的二维卷积神经网络前反向算子、无状态 `nn::function` 函数式接口、训练/推理模式切换、参数与缓冲分离、动量 SGD 与余弦退火调度、端到端 CIFAR-10 训练/断点续训/双卡 DDP 能力，以及与 PyTorch 共享单源配置的数值对齐体系。
+
+```mermaid
+flowchart TB
+    A["example/cifar10 (main.cc, models.cc, dataset.cc, AsyncBatchPrefetcher)"] --> B["nn::Module / Functional (Train/Eval, Buffers, nn::function::*)"]
+    B --> C["Autograd + AMP (Conv2d, BatchNorm2d+Act, MaxPool2d, AdaptiveAvgPool2d, GradScaler)"]
+    C --> D["Dispatcher (DeviceGuard, EnsureContiguous)"]
+    D --> E1["CPU Kernels (OpenMP, BF16/FP16/FP32)"]
+    D --> E2["CUDA Kernels (Chunked Winograd F(2x2,3x3) Fwd/dX/dW, Zero-Transpose 1x1, Pack128 BN+Act)"]
+    A --> F["DDP + Checkpoint (AllReduce Grads & BN Buffers Sync, raw_model StateDict, safetensors/CKPT)"]
+```
 
 | 模块层级 | 主要文件 | 核心职责 |
 | :--- | :--- | :--- |
@@ -19,10 +29,10 @@
 | 连续性与混合精度 | `infini_train/include/{tensor,autocast,grad_scaler,datatype}.h`、`src/{tensor,grad_scaler,datatype}.cc`、`kernels/{cpu,cuda}/{accumulate_grad,elementwise}.*` | 集中式 `Tensor::EnsureContiguous()`；**原生 AMP `BatchNorm2d`（`BF16`/`FP16` 激活 I/O + `FP32` 统计量与参数）**；`Conv2d`/`Linear` (`kLowerPrecision`) 接入 `Autocast`；**框架级 `GradScaler` 支持可选 `ProcessGroup *pg` 跨卡 `AllReduce(kMax)` 溢出标志同步**；补齐 CUDA `FP16` 与 CPU `BF16`/`FP16` `elementwise`/`AccumulateGrad` |
 | 设备内存管理与异步预取 | `core/runtime/{device_guard,cuda/cuda_guard_impl,cpu/cpu_guard_impl}.{h,cc}`、`example/cifar10/dataset.*`、`example/cifar10/main.cc` | 新增跨后端 `MallocHost`/`FreeHost` 页锁定（Pinned）主机内存接口；**双缓冲 `AsyncBatchPrefetcher` + 独立 H2D CUDA Stream + Event 同步**，将 CPU 批量增广与 H2D DMA 与 GPU 计算重叠；OpenMP 批量预抽样 RNG |
 | 优化器、调度器与续训 | `infini_train/include/optimizer.h`、`src/optimizer.cc`、`lr_scheduler.{h,cc}`、`src/checkpoint/{checkpoint,save_planner}.cc`、`kernels/{cpu,cuda}/accumulate_grad.*` | `optimizers::SGD` 支持 `momentum` / `dampening` / `weight_decay` / `nesterov` 及 `sgd.*` 状态持久化；`lr_schedulers::CosineAnnealingLR` 与 `GradScaler` 状态持久化 |
-| 视觉 Autograd 与 Module | `include/autograd/{conv,pooling,normalization,activations}.h`、`src/autograd/*.cc`、`include/nn/modules/{conv,pooling,flatten,normalization,activations}.h`、`src/nn/modules/*.cc`、`nn/functional.{h,cc}` | `Conv2d`（通用 `dilation` 与倍增深度卷积）、**可融合 `BatchNorm2d(BnActivation::{kNone,kRelu,kRelu6}, affine, track_running_stats)`（`INFINITRAIN_FUSE_BN_ACT=1` 默认开启，低精度量化精确门控）**、`MaxPool2d`、`AdaptiveAvgPool2d`、`Flatten`、`ReLU`、`ReLU6`（反向复用前向输出省显存），且统一保存 pre-autocast `orig_input_dtype_`/`orig_weight_dtype_` 以精确还原反向梯度 dtype |
-| CPU / CUDA 内核 | `src/kernels/cpu/{conv2d,batchnorm2d,pooling,relu,elementwise,accumulate_grad}.cc`、`src/kernels/cuda/{conv2d,batchnorm2d,pooling,relu,linear,elementwise}.cu` | CUDA：**`FP32`/`BF16`/`FP16` Tensor Core `Winograd F(2x2,3x3)`**、**`32x33` 共享内存无 Bank Conflict 转置 `NCHW<->CNHW`**、合并 `CNHW` 单次 GEMM、**2D Split-K 确定性并行归约 `BatchNorm2d`（含融合 `ReLU`/`ReLU6`）与 `Depthwise`**、**`Pack128<T>` 128-bit 跨精度向量化访存**；CPU：全算子补齐 `BF16`/`FP16` 分发及**确定性 `oc` 分块 / 固定片段 OpenMP `Conv2dBackward`** |
-| 单元测试 | `tests/vision/CMakeLists.txt`、`tests/vision/test_vision_ops.cc` | **13 组** CPU/CUDA 参数化单元测试（含融合 `BN+Act`、低精度 AMP 闭环与 `GradScaler` 缩放/溢出退避测试） |
-| CIFAR-10 应用与对齐工具 | `example/cifar10/{model_config.json,dataset.{h,cc},models.{h,cc},main.cc,README.md}`、`example/cifar10/scripts/{export_and_align.py,run_5090_full_suite.sh,summarize_5090_results.py}` | 单源 JSON 构建 `ResNet-18` & `MobileNetV2`、`--prefetch`、`--image_size`、`--cifar_stem_override`、`--profile_prefix`（跳过 warmup 仅剖纯训练步）、`.safetensors` + `CKPT` + `ITVT` 互导、**164 项** PyTorch 对齐、PyTorch 基线训练 `--train_pytorch` 及一键 5090 全套回归与汇总脚本 |
+| 视觉 Autograd、Module 与 Functional | `include/autograd/{conv,pooling,normalization,activations}.h`、`src/autograd/*.cc`、`include/nn/modules/{conv,pooling,flatten,normalization,activations}.h`、`src/nn/modules/*.cc`、`include/nn/functional.h`、`src/nn/functional.cc` | `Conv2d`（通用 `dilation` 与倍增深度卷积）、**可融合 `BatchNorm2d(BnActivation::{kNone,kRelu,kRelu6}, affine, track_running_stats)`（`INFINITRAIN_FUSE_BN_ACT=1` 默认开启，低精度量化精确门控）**、`MaxPool2d`（支持 `stride <= 0` 回退 `kernel_size` 与 `padding <= kernel_size / 2` 校验）、`AdaptiveAvgPool2d`、`Flatten`、`ReLU`、`ReLU6`；新增 `nn::function::{Conv2d, BatchNorm2d, MaxPool2d, AdaptiveAvgPool2d, Flatten}` 函数式接口 |
+| CPU / CUDA 内核 | `src/kernels/cpu/{conv2d,batchnorm2d,pooling,relu,elementwise,accumulate_grad}.cc`、`src/kernels/cuda/{conv2d,batchnorm2d,pooling,relu,linear,elementwise,accumulate_grad}.cu` | CUDA：**`FP32`/`BF16`/`FP16` Tensor Core 分块 `Winograd F(2x2,3x3)`（同时覆盖前向 `Y`、反向 `dX` 与反向 `dW`）**、**大空间 `1×1` 零转置 Strided Batched GEMM**、**`FP16`/`BF16` 权重/偏置梯度直出 `FP32` 累加（避免 `Cast` 损失）**、`32x33` 共享内存无 Bank Conflict 转置、`BatchNorm2d` 内循环 `FP32` 累加 + 展平 `Pack128<T>` 全分支向量化、`Depthwise 3×3 (s=1,2)` 循环展开；CPU：补齐 `BF16`/`FP16`/混合精度 `SGDAccumulateGrad` 分发、提升 `DispatchCpuFunc` 至像素循环外部 |
+| 单元测试 | `tests/vision/CMakeLists.txt`、`tests/vision/test_vision_ops.cc` | **16 组** CPU/CUDA 参数化单元测试（新增 `FunctionalVisionOps`、低精度 `LowPrecisionSgdMomentumNesterov` 与多块 `MultiChunkWinogradVsNaiveConv2d` 对拍测试） |
+| CIFAR-10 应用与对齐工具 | `example/cifar10/{model_config.json,dataset.{h,cc},models.{h,cc},main.cc,README.md}`、`example/cifar10/scripts/{export_and_align.py,run_5090_full_suite.sh,summarize_5090_results.py}` | 单源 JSON 构建、DDP 评估/存盘前跨卡同步 BN `Buffers()`（`AllReduce` 均值）并基于未包装 `raw_model` 导出 `StateDict`、**177 项** PyTorch 对齐（含 AMP Winograd `dX+dW` 验证）、稳态 Profiling 与一键全套回归脚本 |
 | 构建、规范与合规文件 | `CMakeLists.txt`、`tests/CMakeLists.txt`、`.gitignore`、`HONOR_CODE.md`、`REFERENCE.md` | CUDA >= 12.8 默认补充 Blackwell `sm_120`、可选 `USE_CUDNN`、全量通过 `clang-format-16` / `Black` / `clang-tidy-18` (`InfiniTrainTidy.so`, 216 TUs) / `IWYU` (192 TUs) |
 
 ---
@@ -46,11 +56,12 @@
 #### (1) `Conv2d`（5 级渐进式高性能 CUDA 体系：`FP32/BF16/FP16 Winograd` / 合并 CNHW 单次 GEMM / Split-K Depthwise / Naive / 可选 cuDNN）
 - **支持特性**：通用 `kernel_size`、`stride`、`padding`、**任意空洞率 `dilation = (dH, dW)` ($d_H, d_W \ge 1$)**、通用 `groups`（含 `groups == 1`、`1 < groups < C_in` 及**任意通道倍增因子 $K = C_{\text{out}} / C_{\text{in}} \ge 1$ 的深度卷积 `groups == in_channels`**）、可选 `bias`。
 - **前向/反向多级优化设计（支持 `INFINITRAIN_CONV2D_ALGO=winograd|gemm|strided_gemm|naive|cudnn`，默认 `auto = winograd` 自研内核）**：
-  1. **自研全精度 + Tensor Core 混合精度 `Winograd F(2x2, 3x3)` 快速最小滤波内核（`winograd` / 默认 `auto`）**：  
-     针对视觉主干最核心的 `3x3, stride=1, padding=1, dilation=1, groups=1` 卷积（`auto` 模式下对 $C_{\text{in}}, C_{\text{out}} \ge 16$ 的主干残差层自动启用，而首层 `conv1` $C_{\text{in}}=3$ 自动走 `K=27` 的合并 `CNHW` 单次 GEMM 以规避 $134\text{ MB}$ 频域扩张流量），统一模板化支持 **`FP32`、`BF16` 与 `FP16`** 的 Lavin & Gray 最小滤波变换 $Y = A^T [(G g G^T) \odot (B^T d B)] A$：
-     - `WinogradFilterTransformKernel<T>` 与 `WinogradInputTransformKernel<T>` 在寄存器内以 FP32 精度完成 $G g G^T$ 与 $B^T d B$ 变换，并以目标精度 `T`（`FP32` / `BF16` / `FP16`）存储频域张量 $U \in \mathbb{R}^{16 \times C_{\text{dst}} \times C_{\text{src}}}$ 与 $V \in \mathbb{R}^{16 \times C_{\text{src}} \times P}$（混合精度下频域工作区体积再降 **50%**）；反向 `dX` 通过空间 $180^\circ$ 翻转与输入/输出通道转置直接复用同一 Winograd 管线；
-     - 经单次 16-batch `cublasGemmStridedBatchedEx`（`BF16`/`FP16` 下启用硬件 Tensor Core + `CUBLAS_COMPUTE_32F` 累加，并直接以 **`FP32` 输出频域乘积 $M$**）将乘法计算量降低 **$2.25\times$**（$36 \to 16$），避免 $A^T M A$ 逆变换减法前截断至 16-bit 引发灾难性有效位抵消；
-     - `WinogradOutputTransformKernel<T>` 在 FP32 寄存器内完成 $A^T M A$ 逆变换并融合 `bias` 偏置加法后一次转型写回。
+  1. **自研全精度 + Tensor Core 混合精度分块 `Winograd F(2x2, 3x3)`（前向 `Y` + 反向 `dX` + 反向 `dW`）及大空间 `1×1` 零转置 GEMM（`winograd` / 默认 `auto`）**：  
+     针对视觉主干最核心的 `3x3, stride=1, padding=1, dilation=1, groups=1` 卷积（`auto` 模式下对 $C_{\text{in}}, C_{\text{out}} \ge 16$ 的主干残差层自动启用，而首层 `conv1` $C_{\text{in}}=3$ 自动走 `K=27` 的合并 `CNHW` 单次 GEMM 以规避 $134\text{ MB}$ 频域扩张流量），统一模板化支持 **`FP32`、`BF16` 与 `FP16`** 的 Lavin & Gray 最小滤波变换：
+     - **分块频域切片 (`ChooseWinogradChunkN`, $k_{\text{target}} = 4096$)**：将长批大小/大特征图按空间 tile 流式切块执行，将频域缓冲封顶在 L2/显存甜点区间；
+     - `WinogradFilterTransformKernel<T>` 与 `WinogradInputTransformKernel<T>` 在寄存器内以 FP32 精度完成 $G g G^T$ 与 $B^T d B$ 变换，并以目标精度 `T`（`FP32` / `BF16` / `FP16`）存储频域张量 $U \in \mathbb{R}^{16 \times C_{\text{dst}} \times C_{\text{src}}}$ 与 $V \in \mathbb{R}^{16 \times C_{\text{src}} \times P}$；反向 `dX` 通过空间 $180^\circ$ 翻转与输入/输出通道转置直接复用同一管线；
+     - **Phase 2 反向权重 `dW` 全 Winograd 化（`WinogradGradOutputTransformKernel`、`WinogradWeightInverseTransformKernel`、`RunWinograd3x3S1P1WeightGrad`）**：通过 $G^T [\sum_p (A \delta_p A^T) \odot (B^T d_p B)] G$ 在频域经单次 16-batch `cublasGemmStridedBatchedEx` 直接累加输出 `FP32` `grad_weight`，**彻底省去原 `Im2ColCNHWKernel` + 独立 `dW` GEMM**；
+     - **大空间 `1×1` 零转置 GEMM (`out_HW >= 256, N > 1`)** 与 **低精度直出 `FP32` `grad_weight`/`grad_bias`**：在非 `gemm`/`strided_gemm` 模式下直接对大特征图 `1×1` 卷积执行无转置 Strided Batched GEMM（前向与 `dX`），并将 `FP16`/`BF16` 卷积 `dW`/`dBias` 直接以 `FP32` 累加写出（由 `autograd::Conv2d` 按 `orig_weight_dtype_` 还原）；全视觉内核统一补齐 `DeviceGuard` 与 `CUDA_CHECK(cudaGetLastError())`。
   2. **共享内存无 Bank Conflict `NCHW <-> CNHW` 转置 + 合并 `CNHW` 单次大矩阵 GEMM + 持久工作区（`gemm`）**：  
      在 `conv2d.cu` 为 `TransposeNCHWToCNHW` 与 `TransposeCNHWToNCHWBias` 引入 `32x33` 共享内存 tile 并支持 128-bit 向量化合并访存，消除高分辨率/大通道下的跨步带宽损失；同时通过支持通用 `dilation` 的 `Im2ColCNHWKernel` 将空间与批大小合并为 $M_{\text{sp}} = N \cdot H_{\text{out}} \cdot W_{\text{out}}$，使前向 `Y`、反向 `dW`（$dY_{\text{cnhw}} \cdot \text{Col}_{\text{cnhw}}^T$，**零 `dw_ws` 额外缓冲、零归约核开销**）与反向 `dX` 全部收敛为 **单次 `batch_count = 1` 满载大矩阵 GEMM**，并融合 `TransposeCNHWToNCHWBiasKernel`；通过每设备 `thread_local` 持久复用的 `DeviceWorkspace` 彻底消除训练步内显存重分配。
   3. **支持通道倍增与 2D Split-K 确定性归约的 Depthwise 专用内核**：当 `groups == C_in`（支持 $C_{\text{out}} = K \cdot C_{\text{in}}, K \ge 1$）时直接调度 `3x3` 循环展开的 `DepthwiseConv2dForwardKernel` / `InputGradKernel`；反向权重梯度在 $N \cdot H_{\text{out}} \cdot W_{\text{out}} \ge 4096$ 时启动 **两阶段确定性 Split-K 归约**（`dim3(C_out * kH * kW, splits)` 双精度分块归约 + 单 Warp `__shfl_down_sync` 汇总），将浅层低通道（$C=32 \Rightarrow 288$ blocks）并行度放大最高 $32\times$（$9216$ blocks）喂满全部 SM，且零原子竞争、100% 确定性。
@@ -62,11 +73,13 @@
   在 `autocast.h` 移除 `"BatchNorm2d"` 的强制 FP32 降级约束（尊重输入精度，并在 `BatchNorm2d` 前反向核内以 FP32 累加均值/方差、缩放偏置及 `running_mean`/`running_var` 更新，辅以 `EnsureFloat32Param` 防御性保障），使残差主干特征图全程保留 16-bit。实测混合精度整网训练峰值显存较前版 AMP-FP32-BN 再降 **`39.5%`（`ResNet-18`: `1134 MB -> 686 MB` 稳态，`693 MB` 首轮）** 与 **`49.4%`（`MobileNetV2`: `1784 MB -> 903 MB`）**！
 - **`BatchNorm2d + ReLU / ReLU6` 算子融合与量化精确反向门控（`INFINITRAIN_FUSE_BN_ACT=0|1`，默认 `1`）**：  
   扩展 `nn::BatchNorm2d` 与 `autograd::BatchNorm2d` 支持 `BnActivation::{kNone, kRelu, kRelu6}` 与可配置 `affine` / `track_running_stats`；在 `ResNet-18` 与 `MobileNetV2` 倒残差块自动把 `BatchNorm2d -> ReLU/ReLU6` 融合为单个前向核与单个反向核。在 `BF16`/`FP16` 下前向写出截断后的低精度值 `T`，反向采用量化后值门控 `static_cast<float>(static_cast<T>(y_raw))` 与未融合路径严格对齐，直接**消除 `MobileNetV2` 50 步内全部 `3,500` 次 `ReLU6Forward`/`ReLU6Backward` 启动与访存（占原设备耗时 `22.83% -> 0%`），BN+Act 联合设备耗时立降 `31.0%`**。
-- **两阶段确定性 2D Split-K 并行归约 + `Pack128<T>` 跨精度 128-bit 向量化**：  
-  在 `MobileNetV2` 浅层（$C = 16, 24, 32$）采用 `dim3(C, splits)` 两阶段确定性 Split-K 归约，并将 `float4` 向量化扩展为模板化 **`Pack128<T>`**（每指令单线程吞吐 4 个 `FP32` 或 8 个 `BF16`/`FP16`），覆盖 `BatchNorm2d` 与 `ReLU(6)` 前反向全部 3 种精度。反向严格实现 PyTorch 等价公式：
+- **两阶段确定性 2D Split-K 并行归约 + `Pack128<T>` 跨精度 128-bit 向量化（Phase 2 内循环降 FP32 & 全分支向量化）**：  
+  在 `MobileNetV2` 浅层（$C = 16, 24, 32$）采用 `dim3(C, splits)` 两阶段确定性 Split-K 归约，并将 `float4` 向量化扩展为模板化 **`Pack128<T>`**（每指令单线程吞吐 4 个 `FP32` 或 8 个 `BF16`/`FP16`），覆盖 `BatchNorm2d` 与 `ReLU(6)` 前反向全部 3 种精度。Phase 2 进一步消除了 `batchnorm2d.cu` 像素内循环的 `FP64` 指令开销（改为像素级 `FP32` 累加、仅在 `cub::BlockReduce` 阶段升维至 `double`）并解除 `splits == 1` 下的向量化禁用门控，同时将 `cpu/batchnorm2d.cc` 中的 `DispatchCpuFunc` 提升到像素循环之外。反向严格实现 PyTorch 等价公式：
   $$
   \frac{\partial \mathcal{L}}{\partial x_i} = \frac{\gamma \cdot \text{inv\_std}}{M} \left( M \cdot dy_i - \sum_j dy_j - \hat{x}_i \sum_j dy_j \hat{x}_j \right), \quad M = N \cdot H \cdot W
   $$
+- **Phase 2 DDP Buffer 同步、未包装导出与低精度 `SGDAccumulateGrad` 修复**：  
+  `example/cifar10/main.cc` 保留 `DistributedDataParallel` 包装前的 `raw_model` 句柄，在 `evaluate()` 与存盘前通过 `SyncDdpBatchNormBuffers` 对浮点 BN Buffers 执行跨卡 `AllReduce` 均值同步，并用 `raw_model->StateDict()` 导出 `.safetensors`/`.ckpt`/`.bin`（规避 `module.` 前缀并在存盘后补充 `DdpBarrier` 避免竞态）；同时重写 CPU 版 `SGDAccumulateGrad`（全浮点类型及混合梯度模板）与 CUDA 版 `<GradT, ParamT>` 异构模板分发，彻底修复低精度参数更新隐患。
 - **页锁定（Pinned）主机内存 + 双缓冲异步预取器 `AsyncBatchPrefetcher`（`--prefetch=true`）**：  
   在 `DeviceGuardImpl` 新增 `MallocHost`/`FreeHost`（CUDA 后端映射至 `cudaMallocHost`/`cudaFreeHost`）；`AsyncBatchPrefetcher` 在后台线程使用 OpenMP 并行组装批次写入双缓冲 Pinned 内存（配合 `CIFAR10Dataset::ReadBatchInto` 零额外分配），经独立 `h2d_stream_` 与 `cudaEvent_t` 信号同步实现与 GPU 训练步完全异步重叠。
 - **确定性 CPU OpenMP `Conv2dBackward` 与全低精度 CPU 支持**：  
@@ -125,7 +138,7 @@
 
 - **计算精度**：CPU 与 CUDA 均在严格 FP32 下测试；PyTorch 显式设置 `torch.backends.cuda.matmul.allow_tf32 = False` 与 `torch.backends.cudnn.allow_tf32 = False`，消除 Ampere/Blackwell TensorFloat-32 自动降精度引入的系统偏差。
 - **单源一致与权重同步**：PyTorch 与 InfiniTrain 共同解析 `example/cifar10/model_config.json`，并同时验证 **`.safetensors`**、**InfiniTrain 原生 `CKPT` (`0x54504B43`)** 与 `ITVT` 三种二进制格式精确传输全部 `state_dict` 参数、BN buffers 与输入样本，确保比特级输入一致。
-- **验证覆盖**：由 `example/cifar10/scripts/export_and_align.py --align --devices cuda cpu` 一键自动执行 **164 项对齐记录**（涵盖空洞卷积 `dilation=2`、倍增深度卷积 `C_out=2*C_in`、自研 `Winograd F(2x2, 3x3)`、**融合 `BN + ReLU/ReLU6`（`FP32`/`BF16`/`FP16` + 无仿射/评估模式）**、**`64x64` ImageNet `7x7 s=2` 主干变体**、`.safetensors`/`CKPT` 原生加载，以及 **CUDA `BF16` 与 `FP16 + GradScaler` 混合精度 Tensor Core 整网前反向+参数更新对齐**），CPU 与 CUDA 全部 164 项断言均以 exit code `0` 通过。
+- **验证覆盖**：由 `example/cifar10/scripts/export_and_align.py --align --devices cuda cpu` 一键自动执行 **177 项对齐记录**（Phase 2 在原 164 项基础上新增 `Winograd 64->64` FP32 全尺度及 **CUDA 多分块 `128×32×32` `Winograd F(2x2,3x3)` `FP16`/`BF16` AMP `dX+dW` 专门对齐**：`16->32` 与 `64->64` 下 `FP16` `y`/`dx`/`dw` `rel_l2 = 5.30e-4 ~ 5.99e-4`，`BF16` `4.21e-3 ~ 4.77e-3`；`ResNet-18 safetensors FP16` 全局梯度 `rel_l2` 进一步收敛至 **`1.41e-4`**），CPU 与 CUDA 全部 177 项断言均以 exit code `0` 通过。
 
 ---
 
@@ -250,130 +263,121 @@
 
 | 构建模式 / 官方 CI 检查项 | 运行结果 | 说明 |
 | :--- | :--- | :--- |
-| **`build/cpu` 全量 CTest** (`-j 4`) | **323 / 323 通过 (`100%`)**（实跑 **305** 通过，18 个 CUDA 专用测试自动跳过，0 失败） | 包含 `CPU/VisionOpsTest.*` **13 / 13 通过**；纯 CPU 环境零阻塞 |
-| **`build/cuda` 视觉与 Checkpoint 验证** (`5060` + `5090`) | **`test_vision_cuda` 13 / 13、`test_checkpoint_cuda` 36 / 36 通过 (`RC = 0`)** | 含 `CUDA/VisionOpsTest.*` **13 / 13**（`GradScaler` 反缩放/溢出单测全过）、`test_checkpoint_cuda` 5090 上 **`4.32 s`** 36/36 全过（`run_5090_full_suite.sh` 设为 `--timeout 120`） |
+| **`build/cpu` 全量 CTest** (`-j 8`) | **326 / 326 通过 (`100%`)**（实跑 **307** 通过，19 个 CUDA 专用测试自动跳过，0 失败） | 包含 `CPU/VisionOpsTest.*` **15 / 15 通过**（CUDA Winograd 对拍按设计跳过）；纯 CPU 环境零阻塞 |
+| **`build/cuda` 视觉、Checkpoint 与全量 CTest** (`5060` + `2×5090` Phase 2) | **5090 `ctest_cuda` `352 / 352` 通过**；`test_vision_cuda` **16 / 16**、`test_checkpoint_cuda` **36 / 36** 通过 (`RC = 0`) | 5090 全量 CUDA CTest `0` 失败（含 19 项 CPU-only 占位跳过）；`test_vision_cuda` 含新增 `FunctionalVisionOps`、`LowPrecisionSgdMomentumNesterov` 与多块 `Winograd` 对拍（`1.19 s`），`test_checkpoint_cuda` `0.71 s` 全过 |
 | **GitHub Actions `Format Check`** | **0 错误通过 (`RC = 0`)** | `scripts/clang_format_diff.py --all --check --clang-format clang-format-16` 与 `python3 -m black --check scripts infini_train example` 全量通过 |
-| **GitHub Actions `clang-tidy`** | **0 诊断通过 (`RC = 0`)** | 基于 `clang-18` / `clang-tidy-18` 加载官方插件 `InfiniTrainTidy.so`，全库修改及关联编译单元 `0` 诊断 |
-| **GitHub Actions `IWYU`** | **0 违规通过 (`RC = 0`)** | 基于 `clang-17` + `include-what-you-use 0.21` 运行 `scripts/iwyu.py`，修改编译单元全部精确通过 |
+| **GitHub Actions `clang-tidy`** | **0 诊断通过 (`RC = 0`)** | 基于 `clang-18` / `clang-tidy-18` 加载官方插件 `InfiniTrainTidy.so`，全仓 **216 编译单元** `0` 诊断 |
+| **GitHub Actions `IWYU`** | **0 违规通过 (`RC = 0`)** | 基于 `clang-17` + `include-what-you-use 0.21` 运行 `scripts/iwyu.py --all`，全仓 **192 编译单元** `0` 违规 |
 
 ---
 
 ### 3.2 CIFAR-10 端到端训练、PyTorch Apple-to-Apple 对照与精度结果
 
-配置：全局有效 `batch_size=128`（单卡 `bs=128`；双卡 DDP 每卡 `bs=64, dp=2`）、`epochs=20`、`SGD(lr=0.1, momentum=0.9, weight_decay=5e-4)`、`CosineAnnealingLR(T_max=20)`、基线数据增广（`RandomCrop(32, pad=4)` + `RandomHorizontalFlip(0.5)` + `Normalize`）。下表汇总 **Phase 1（原生 AMP BN + 融合 `BN+ReLU(6)` + `Pack128` + Pinned 预取）后** **`2 × RTX 5090` 与 `1 × RTX 5060`** 全量实测结果，以及同机同超参 PyTorch 基线：
+配置：全局有效 `batch_size=128`（单卡 `bs=128`；双卡 DDP 每卡 `bs=64, dp=2`）、`epochs=20`、`SGD(lr=0.1, momentum=0.9, weight_decay=5e-4)`、`CosineAnnealingLR(T_max=20)`、基线数据增广（`RandomCrop(32, pad=4)` + `RandomHorizontalFlip(0.5)` + `Normalize`）。下表汇总 **Phase 2 全栈优化后在 `2 × RTX 5090`** 与 **Phase 1 `1 × RTX 5060`** 上的实测收敛结果及同机 PyTorch 基线：
 
 | 框架与硬件平台 | 模型 | 精度模式 | 最终 Train Loss | 最终 Test Loss | **最终 Test Acc** | 验收门槛 / 对 PyTorch 差值 | 均值训练吞吐 / 总耗时 | 每卡峰值显存 (`used` / `reserved`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **InfiniTrain 2 × RTX 5090** *(Phase 1 DDP)* | **ResNet-18** | FP32 | **0.1234** | **0.2750** | **90.99%** | `>= 80%` (**+10.99%**) | **8,712.9 imgs/s** (117.76 s) | **634 MB** / 736 MB |
-| **InfiniTrain 2 × RTX 5090** *(Phase 1 DDP)* | **MobileNetV2** | FP32 | **0.1592** | **0.2609** | **91.45%** | **`>= 70%`（超同机 PyTorch `+0.75%`）** | **4,918.0 imgs/s** (206.65 s) | **905 MB** / 928 MB |
-| **InfiniTrain 1 × RTX 5090** *(Phase 1)* | **ResNet-18** | FP32 | 0.1300 | 0.2891 | **90.88%** | `>= 80%` (+10.88%) | **5,516.6 imgs/s** (187.69 s) | 1,100~1,126 MB / 1,280 MB |
-| **InfiniTrain 1 × RTX 5090** *(Phase 1)* | **ResNet-18** | **BF16** | **0.1085** | **0.2773** | **91.23%** | `>= 80%` (+11.23%) | **9,229.0 imgs/s** (**112.12 s**) | **686~693 MB** / 800 MB |
-| **InfiniTrain 1 × RTX 5090** *(Phase 1)* | **ResNet-18** | **FP16 + GradScaler** | 0.1308 | 0.2990 | **90.42%** | `>= 80%` (+10.42%) | **9,688.8 imgs/s** (**106.62 s**) | **686~693 MB** / 832 MB |
-| **InfiniTrain 1 × RTX 5090** *(Phase 1)* | **MobileNetV2** | FP32 | 0.1426 | 0.2667 | **91.16%** | **`>= 70%`（超同机 PyTorch FP32 `+0.46%`）** | 3,384.6 imgs/s (301.49 s) | **1,775 MB** / 1,824 MB |
-| **InfiniTrain 1 × RTX 5090** *(Phase 1)* | **MobileNetV2** | **BF16** | **0.1397** | **0.2551** | **91.42%** | **`>= 70%`（超 PyTorch FP16 `+1.48%`！）** | **5,301.1 imgs/s** (192.09 s) | **903 MB** / 928 MB（比 PyTorch FP16 **低 `-27.5%`**） |
-| **InfiniTrain 1 × RTX 5090** *(Phase 1)* | **MobileNetV2** | **FP16 + GradScaler** | **0.1459** | **0.2596** | **91.41%** | **`>= 70%`（超 PyTorch FP16 `+1.47%`！）** | **5,218.9 imgs/s** (195.08 s) | **903 MB** / 928 MB（比 PyTorch FP16 **低 `-27.5%`**） |
-| **PyTorch 1 × RTX 5090** *(nv25.01, Apple-to-Apple)* | ResNet-18 | FP32 | 0.0876 | 0.2571 | 91.89% | — | 8,916.8 imgs/s (119.23 s) | 932.1 MB |
-| **PyTorch 1 × RTX 5090** *(nv25.01, Apple-to-Apple)* | ResNet-18 | FP16 + GradScaler | 0.0952 | 0.2581 | 91.55% | — | 11,077.5 imgs/s (93.45 s) | 450.1 MB |
-| **PyTorch 1 × RTX 5090** *(nv25.01, Apple-to-Apple)* | MobileNetV2 | FP32 | 0.1637 | 0.2744 | 90.70% | — | 8,229.0 imgs/s (127.97 s) | 2,397.9 MB |
-| **PyTorch 1 × RTX 5090** *(nv25.01, Apple-to-Apple)* | MobileNetV2 | FP16 + GradScaler | 0.2120 | 0.3007 | 89.94% | — | 7,626.0 imgs/s (136.32 s) | 1,245.1 MB |
+| **InfiniTrain 2 × RTX 5090** *(Phase 2 DDP)* | **ResNet-18** | FP32 | 0.1421 | 0.2878 | **90.68%** | `>= 80%` (+10.68%) | **9,647.8 imgs/s** (106.62 s) | **522 MB** / 576 MB |
+| **InfiniTrain 2 × RTX 5090** *(Phase 2 DDP)* | **ResNet-18** | **FP16 + GradScaler** | **0.1175** | **0.2732** | **90.97%** | `>= 80%` (**`55.05 s`, 比 PT FP16 快 `1.73x`!**) | **18,838.8 imgs/s** (**55.05 s**) | **368 MB** / 416 MB |
+| **InfiniTrain 2 × RTX 5090** *(Phase 2 DDP)* | **MobileNetV2** | FP32 | 0.1519 | **0.2464** | **91.96%** | **`>= 70%`（超同机 PyTorch `+0.81%`）** | **6,103.9 imgs/s** (166.51 s) | **905 MB** / 928 MB |
+| **InfiniTrain 2 × RTX 5090** *(Phase 2 DDP)* | **MobileNetV2** | **FP16 + GradScaler** | **0.1530** | **0.2578** | **91.36%** | **`>= 70%`（超同机 PyTorch FP16 `+1.42%`!）** | **10,988.1 imgs/s** (**94.55 s**) | **470 MB** / 480 MB |
+| **InfiniTrain 1 × RTX 5090** *(Phase 2)* | **ResNet-18** | FP32 | 0.1340 | 0.2916 | **90.51%** | `>= 80%` (+10.51%) | **6,317.4 imgs/s** (163.84 s) | **788 MB** / 960 MB |
+| **InfiniTrain 1 × RTX 5090** *(Phase 2)* | **ResNet-18** | **BF16** | **0.1055** | **0.2718** | **91.48%** | `>= 80%` (+11.48%, **比 PT FP16 快 `30%`!**) | **15,731.0 imgs/s** (**66.83 s**) | **478 MB** / 576 MB |
+| **InfiniTrain 1 × RTX 5090** *(Phase 2)* | **ResNet-18** | **FP16 + GradScaler** | **0.1135** | 0.2836 | **91.05%** | `>= 80%` (**`61.27 s`, 比 PT FP16 快 `1.56x`!**) | **17,205.5 imgs/s** (**61.27 s**) | **478 MB** / 576 MB |
+| **InfiniTrain 1 × RTX 5090** *(Phase 2)* | **MobileNetV2** | FP32 | 0.1404 | **0.2510** | **91.70%** | **`>= 70%`（超同机 PyTorch FP32 `+0.55%`）** | 4,615.5 imgs/s (221.64 s) | **1,775 MB** / 1,824 MB |
+| **InfiniTrain 1 × RTX 5090** *(Phase 2)* | **MobileNetV2** | **BF16** | **0.1372** | **0.2616** | **91.25%** | **`>= 70%`（超 PT FP16 `+1.31%` 且耗时 `-28%`!）** | **9,723.6 imgs/s** (**106.29 s**) | **903 MB** / 928 MB（**-27.5%**） |
+| **InfiniTrain 1 × RTX 5090** *(Phase 2)* | **MobileNetV2** | **FP16 + GradScaler** | **0.1441** | **0.2616** | **91.03%** | **`>= 70%`（超 PT FP16 `+1.09%` 且耗时 `-25%`!）** | **9,292.2 imgs/s** (**111.06 s**) | **903 MB** / 928 MB（**-27.5%**） |
+| **PyTorch 1 × RTX 5090** *(nv25.01, Apple-to-Apple)* | ResNet-18 | FP32 / FP16 | 0.0901 / 0.0952 | 0.2498 / 0.2581 | 91.91% / 91.55% | — | 8,841.0 / 10,843.1 imgs/s (120.26 / 95.45 s) | 932.1 / 450.1 MB |
+| **PyTorch 1 × RTX 5090** *(nv25.01, Apple-to-Apple)* | MobileNetV2 | FP32 / FP16 | 0.1551 / 0.2120 | 0.2685 / 0.3007 | 91.15% / 89.94% | — | 8,183.3 / 7,038.9 imgs/s (128.74 / 147.93 s) | 2,397.9 / 1,245.1 MB |
 | **InfiniTrain 1 × RTX 5060** *(Phase 1)* | **ResNet-18** | **FP16 + GradScaler** | 0.1217 | 0.2895 | **90.79%** | `>= 80%` (+10.79%) | **1,686.2 imgs/s** (617.05 s) | **686 MB 稳态 / 693 MB** |
 | **InfiniTrain 1 × RTX 5060** *(Phase 1)* | **MobileNetV2** | **BF16 / FP16** | 0.1337 / 0.1391 | 0.2535 / 0.2651 | **91.77% / 91.30%** | **均超 PyTorch 5060 FP16 (`91.10%`)** | 1,051.8 / 1,009.4 imgs/s | **903 MB** / 928 MB（**-35.9%**） |
 | **PyTorch 1 × RTX 5060** *(2.11+cu128)* | ResNet-18 | FP32 / FP16 | 0.0920 / 0.0821 | 0.2542 / 0.2472 | 91.82% / 92.04% | — | 1,507.6 / 3,471.0 imgs/s | 748.6 / 440.2 MB |
 | **PyTorch 1 × RTX 5060** *(2.11+cu128)* | MobileNetV2 | FP32 / FP16 | 0.1692 / 0.1625 | 0.2741 / 0.2695 | 90.87% / 91.10% | — | 1,710.5 / 3,400.5 imgs/s | 2,387.0 / 1,408.9 MB |
 
-> 注：在 **RTX 5090** 上，`ResNet-18 BF16`（**112.12 s**）与 `FP16`（**106.62 s**）含增广与评测的 20 轮总耗时均快于同机 PyTorch FP32（**119.23 s**）；`MobileNetV2` 则在 `FP32`（**91.16%** / **91.45%**）、`BF16`（**91.42%**）与 `FP16`（**91.41%**）全部三条链路实现精度全面反超同机 PyTorch（FP32 `90.70%` / FP16 `89.94%`），且显存降低 **`26.0%~27.5%`**。
+> 注：在 **RTX 5090 (Phase 2)** 上，**全部 4 条单卡混合精度 20-Epoch 全周期训练耗时均全面反超同机 PyTorch FP16**（`ResNet-18 FP16` **`61.27 s`** vs PyTorch `95.45 s`、`BF16` **`66.83 s`**；`MobileNetV2 BF16` **`106.29 s`** / `FP16` **`111.06 s`** vs PyTorch `147.93 s`，且 `MV2` 在 `FP32/BF16/FP16` 精度 **91.70%/91.25%/91.03%** 全面反超同机 PyTorch FP16 `89.94%`，显存低 **`27.5%`**）。
 
-**RTX 5090 20-Epoch 断点续训一致性和 RTX 5060 关键轨迹节点验证**：
-- **RTX 5090 `MobileNetV2 FP16 + GradScaler` Epoch 10 -> 12 续训**：从 Epoch 10 完整存档（`473 tensor shards` + `grad_scaler.ckpt`）恢复训练 Epoch 11–12，首步 `step 3901` (`train_loss=0.3684`)、Epoch 11（`train_loss=0.4723, test_loss=0.5416, test_acc=81.50%, lr=0.04218`）与 Epoch 12（`train_loss=0.4331, test_loss=0.4974, test_acc=83.56%, lr=0.03455`）与连续 20-epoch 训练日志 **逐位完全重合**。
+**RTX 5090 Phase 2 单卡/双卡 20-Epoch 断点续训一致性和 RTX 5060 关键轨迹节点验证**：
+- **RTX 5090 单卡 `MobileNetV2 FP16 + GradScaler` Epoch 10 -> 12 续训**：从 Epoch 10 完整存档（`473 tensor shards` + `grad_scaler.ckpt`）恢复训练 Epoch 11–12，Epoch 11（`train_loss=0.4726, test_loss=0.5538, test_acc=81.37%, lr=0.04218`）与 Epoch 12（`train_loss=0.4334, test_loss=0.4480, test_acc=84.70%, lr=0.03455`）与连续 20-epoch 训练日志 **逐位完全重合**。
+- **RTX 5090 双卡 DDP `ResNet-18 FP16 + GradScaler` Epoch 10 -> 12 续训**：从 Epoch 10 分布式存档恢复训练 Epoch 11–12，Epoch 11（`train_loss=0.4723, test_loss=0.5842, test_acc=80.13%, lr=0.04218`）与 Epoch 12（`train_loss=0.4179, test_loss=0.4540, test_acc=84.34%, lr=0.03455`）与连续双卡 20-epoch 训练 **逐位完全重合**。
 - **RTX 5060 Phase 1 关键轨迹节点**：`ResNet-18 FP16`（Ep1 `38.57%` -> Ep5 `62.12%` -> Ep10 `79.42%` -> Ep15 `86.61%` -> Ep20 **`90.79%`**），`MobileNetV2 BF16`（Ep1 `49.08%` -> Ep10 `80.09%` -> Ep15 `87.64%` -> Ep20 **`91.77%`**），`MobileNetV2 FP16`（Ep10 `80.82%` -> 续训 Ep11 **`83.71%`** (`0.4610/0.4644`) -> Ep20 **`91.30%`**）。
 
 **CPU 端到端与 OpenMP 确定性基准验证**：
-- **5090 宿主机 CPU (`OMP_NUM_THREADS=16`)**：在 384 逻辑核 / cgroup 50 核配额容器中通过限制线程避免屏障竞争后，`ResNet-18 (float32, bs=32)` 纯计算步从 `11,717.740 ms` 加速 **12.5x** 至 **`937.410 ms/step` (`34.1 imgs/s`)**。
+- **5090 宿主机 CPU (`OMP_NUM_THREADS=16`)**：在 384 逻辑核 / cgroup 50 核配额容器中通过限制线程避免屏障竞争后，`ResNet-18 (float32, bs=32)` 纯计算步在 Phase 2 进一步提升至 **`844.117 ms/step` (`37.9 imgs/s`)**（较无限制 `11,717.740 ms` 加速 **`13.9x`**）。
 - **本地开发机 CPU (OpenMP)**：`ResNet-18 (float32, bs=32)` 纯计算基准 **`1,214.003 ms/step` (`26.4 imgs/s`)**，10-step 对齐最大相对误差 `1.09e-4`；`MobileNetV2 (float32, bs=16, max_steps=5)` `test_loss=2.3069`、`18.8 imgs/s`、`3.08e-3`。
 
 ---
 
 ### 3.3 同配置 PyTorch 单卡吞吐与显存峰值对比（`allow_tf32=False`）
 
-#### (A) 赛题目标平台：NVIDIA GeForce RTX 5090 (32 GB, Phase 1 全栈优化实测, `allow_tf32=False`)
+#### (A) 赛题目标平台：NVIDIA GeForce RTX 5090 (32 GB, Phase 2 全栈优化实测, `allow_tf32=False`)
 
 ##### (A-1) CIFAR-10 (`32×32`) 单卡全精度 × 全 Batch Size 对比（`30` 步稳定计时，`--prefetch=true`）
 
 | 模型与精度 | BS | InfiniTrain `compute` / `e2e` (imgs/s) | PyTorch (`allow_tf32=False`, imgs/s) | **吞吐比例 (IT/PT)** | **InfiniTrain `used` (`compute`/`e2e`)** | PyTorch `max_allocated` | **显存比例 (IT/PT)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **ResNet-18 (FP32)** | 32 | 4,903.0 / **4,905.7** | 5,538.8 | **88.6%** | 362 / 363 MB | 313.1 MB | 1.16x |
-| **ResNet-18 (FP32)** | 64 | 5,948.9 / **5,953.4** | 10,596.3 | **56.2%** | 608 / 608 MB | 591.7 MB | 1.03x |
-| **ResNet-18 (FP32)** | 128 | 6,417.0 / **6,473.0** *(较 Phase 0 **+98.7%**)* | 10,075.6 | **64.2%** | 1,098 / 1,100 MB | 934.7 MB | 1.18x |
-| **ResNet-18 (FP32)** | 256 | **6,391.7** / 6,347.6 | 9,912.2 | **64.5%** | 2,081 / 2,084 MB | 1,338.7 MB | 1.55x |
-| **ResNet-18 (BF16)** | 32 / 64 | **8,704.4** / **10,159.2** | 6,411.7 / 9,875.7 | **1.36x / 1.03x (反超!)** | **268 / 408 MB** | 236.7 / 304.0 MB | 1.13x / 1.34x |
-| **ResNet-18 (BF16)** | 128 / 256 | **10,494.5** *(较 Phase 0 **+126.3%**)* / **10,450.0** | 19,555.7 / 21,427.9 | **53.7% / 48.8%** | **686 / 1,247 MB** | 453.6 / 737.8 MB | 1.51x / 1.69x |
-| **ResNet-18 (FP16)** | 32 / 64 | **8,461.5** / **10,325.4** | 4,648.1 / 7,401.7 | **1.82x / 1.40x (反超!)** | **268 / 407 MB** | 234.9 / 306.7 MB | 1.14x / 1.33x |
-| **ResNet-18 (FP16)** | 128 / 256 | **10,803.2 (`e2e 10,499.1`)** / **10,757.7** | 12,172.2 / 15,815.5 | **88.8% / 68.0%** | **685 / 1,244 MB** | 449.9 / 743.0 MB | 1.52x / 1.67x |
-| **MobileNetV2 (FP32)** | 32 | **3,967.6** / 3,937.3 | 2,659.8 | **1.49x (反超!)** | **456 / 457 MB** | 658.1 MB | **0.69x (`-30.7%`)** |
-| **MobileNetV2 (FP32)** | 64 | **4,492.2** / 4,420.2 | 5,896.8 | **76.2%** | **895 / 896 MB** | 1,239.6 MB | **0.72x (`-27.8%`)** |
-| **MobileNetV2 (FP32)** | 128 | **5,070.7** / 5,003.8 | 9,237.6 | **54.9%** | **1,774 / 1,775 MB** | 2,397.7 MB | **0.74x (`-26.0%`)** |
-| **MobileNetV2 (FP32)** | 256 | **5,268.6** / 5,209.7 | 9,538.2 | **55.2%** | **3,531 / 3,534 MB** | 4,735.6 MB | **0.75x (`-25.4%`)** |
-| **MobileNetV2 (BF16)** | 32 / 64 | **5,184.9** / **6,288.2** | 3,013.4 / 5,985.3 | **1.72x / 1.05x (反超!)** | **241 / 461 MB** | 365.8 / 659.6 MB | **0.66x / 0.70x (`-34.1%`)** |
-| **MobileNetV2 (BF16)** | 128 / 256 | **6,968.1** *(e2e 6,484.8)* / **7,311.4** | 12,041.5 / 13,154.5 | **57.9% / 55.6%** | **901 / 1,784 MB** | 1,241.6 / 2,406.0 MB | **0.73x / 0.74x (`-27.4%`)** |
-| **MobileNetV2 (FP16)** | 32 / 64 | **4,538.5** / **6,048.2** | 3,138.6 / 6,045.1 | **1.45x / 1.00x (反超!)** | **241 / 461 MB** | 366.8 / 659.6 MB | **0.66x / 0.70x (`-34.3%`)** |
-| **MobileNetV2 (FP16)** | 128 / 256 | **6,832.8** *(e2e 5,728.7)* / **7,212.2** | 11,094.8 / 13,989.5 | **61.6% / 51.6%** | **901 / 1,781 MB** | 1,241.6 / 2,406.5 MB | **0.73x / 0.74x (`-27.4%`)** |
+| **ResNet-18 (FP32)** | 32 | 6,242.8 / **6,294.3** | 5,980.8 | **1.05x (反超!)** | **306 / 307 MB** | 313.1 MB | **0.98x (`-2%`)** |
+| **ResNet-18 (FP32)** | 64 | 6,797.6 / **6,814.0** | 10,484.0 | **65.0%** | **496 / 496 MB** | 591.7 MB | **0.84x (`-16%`)** |
+| **ResNet-18 (FP32)** | 128 | 7,323.3 / **7,420.0** *(较 Ph1 `+14.6%`)* | 10,065.4 | **73.7%** | **786 / 788 MB** | 934.7 MB | **0.84x (`-16%`)** |
+| **ResNet-18 (FP32)** | 256 | **7,253.0** / 7,178.4 | 9,898.2 | **73.3%** | 1,457 / 1,460 MB | 1,338.7 MB | 1.09x |
+| **ResNet-18 (BF16)** | 32 / 64 | **12,801.2** / **15,760.4** | 5,007.7 / 6,246.7 | **2.56x / 2.52x (大幅反超!)** | **227 / 330 MB** | 236.7 / 304.0 MB | **0.96x** / 1.09x |
+| **ResNet-18 (BF16)** | 128 / 256 | **18,170.8** *(较 Ph1 **+73.1%**)* / **18,883.8** | 16,639.3 / 21,409.6 | **1.09x (反超!)** / **88.2%** | **476 / 832 MB** | 453.6 / 737.8 MB | 1.05x / 1.13x |
+| **ResNet-18 (FP16)** | 32 / 64 | **12,449.8** / **16,674.1** | 5,976.7 / 7,679.2 | **2.08x / 2.17x (大幅反超!)** | **227 / 330 MB** | 234.9 / 306.7 MB | **0.97x** / 1.08x |
+| **ResNet-18 (FP16)** | 128 / 256 | **20,106.1 (`e2e 19,443.6`)** / **21,730.3** | 12,088.8 / 15,799.2 | **1.66x / 1.38x (全线反超!)** | **476 / 832 MB** | 449.9 / 743.0 MB | 1.06x / 1.12x |
+| **MobileNetV2 (FP32)** | 32 / 64 | **5,821.3** / **6,726.2** | 3,004.5 / 5,811.2 | **1.94x / 1.16x (反超!)** | **456 / 895 MB** | 658.1 / 1,239.6 MB | **0.69x / 0.72x (`-31%~-28%`)** |
+| **MobileNetV2 (FP32)** | 128 / 256 | **7,898.2** *(较 Ph1 **+55.8%**)* / **8,361.6** | 9,240.2 / 9,534.9 | **85.5% / 87.7%** | **1,774 / 3,531 MB** | 2,397.7 / 4,735.6 MB | **0.74x / 0.75x (`-26%~-25%`)** |
+| **MobileNetV2 (BF16)** | 32 / 64 | **8,063.1** / **12,291.2** | 3,357.4 / 6,670.4 | **2.40x / 1.84x (大幅反超!)** | **241 / 461 MB** | 365.8 / 659.6 MB | **0.66x / 0.70x (`-34%~-30%`)** |
+| **MobileNetV2 (BF16)** | 128 / 256 | **14,785.6** *(较 Ph1 **+112.2%**)* / **15,860.5** | 12,772.6 / 13,152.0 | **1.16x / 1.21x (全尺寸反超!)** | **901 / 1,781 MB** | 1,241.6 / 2,406.0 MB | **0.73x / 0.74x (`-27%~-26%`)** |
+| **MobileNetV2 (FP16)** | 32 / 64 | **6,916.1** / **11,262.1** | 3,123.2 / 6,178.0 | **2.21x / 1.82x (反超!)** | **241 / 461 MB** | 366.8 / 659.6 MB | **0.66x / 0.70x (`-34%~-30%`)** |
+| **MobileNetV2 (FP16)** | 128 / 256 | **14,121.7** *(较 Ph1 **+106.7%**)* / **15,461.4** | 11,075.6 / 16,044.6 | **1.28x (反超!)** / **96.4%** | **901 / 1,781 MB** | 1,241.6 / 2,406.5 MB | **0.73x / 0.74x (`-27%~-26%`)** |
 
 ##### (A-2) RTX 5090 ImageNet Standard Stem (`224×224`, `--image_size=224 --cifar_stem_override=0`, `20` 步)
 
 | 模型与精度 | BS | InfiniTrain 5090 (imgs/s, step ms) | PyTorch 5090 (`allow_tf32=False`, imgs/s) | **吞吐比例 (IT/PT)** | **InfiniTrain `used`** | PyTorch `max_allocated` | **显存优势 (IT vs PT)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **ResNet-18 (FP32)** | 32 / 64 | **1,713.4** (18.68 ms) / **1,721.9** (37.17 ms) | 3,320.9 / 3,199.3 | **51.6% / 53.8%** | 1,013 / 1,908 MB | 904.3 / 1,566.8 MB | 1.12x / 1.22x |
-| **ResNet-18 (BF16)** | 32 / 64 | **2,790.1** (11.47 ms) / **2,770.3** (23.10 ms) | 4,561.3 / 4,937.4 | **61.2% / 56.1%** | 668 / 1,208 MB | 542.8 / 926.5 MB | 1.23x / 1.30x |
-| **ResNet-18 (FP16)** | 32 / 64 | **2,934.7** (10.90 ms) / **2,891.5** (22.13 ms) | 3,855.1 / 5,344.8 | **76.1% / 54.1%** | 668 / 1,208 MB | 545.6 / 926.3 MB | 1.22x / 1.30x |
-| **MobileNetV2 (FP32)** | 32 / 64 | **444.0** (72.07 ms) / **445.9** (143.52 ms) | 767.7 / 717.0 | **57.8% / 62.2%** | **5,411 / 10,806 MB** | 7,270.6 / 14,478.8 MB | **0.74x (`-25.4%` / `-3,673 MB`)** |
-| **MobileNetV2 (BF16)** | 32 / 64 | **648.1** (49.38 ms) / **658.5** (97.19 ms) | 1,178.7 / 1,094.6 | **55.0% / 60.2%** | **2,737 / 5,452 MB** | 3,672.8 / 7,303.9 MB | **0.75x (`-25.4%` / `-1,852 MB`)** |
-| **MobileNetV2 (FP16)** | 32 / 64 | **651.0** (49.15 ms) / **658.4** (97.20 ms) | 1,463.2 / 1,415.1 | **44.5% / 46.5%** | **2,737 / 5,452 MB** | 3,673.9 / 7,303.9 MB | **0.74x (`-25.4%` / `-1,852 MB`)** |
+| **ResNet-18 (FP32)** | 32 / 64 | **1,820.4** (17.58 ms) / **1,856.8** (34.47 ms) | 3,314.5 / 3,194.2 | **54.9% / 58.1%** | 1,013 / 1,908 MB | 904.3 / 1,566.8 MB | 1.12x / 1.22x |
+| **ResNet-18 (BF16)** | 32 / 64 | **3,888.7** (8.23 ms) / **4,113.4** (15.56 ms) | 4,545.2 / 4,930.3 | **85.6% / 83.4%** | 615 / 1,106 MB | 542.8 / 926.5 MB | 1.13x / 1.19x |
+| **ResNet-18 (FP16)** | 32 / 64 | **4,743.6** (6.75 ms) / **4,968.6** (12.88 ms) | 3,894.3 / 5,280.6 | **1.22x (反超!) / 94.1%** | 615 / 1,106 MB | 545.6 / 926.3 MB | 1.13x / 1.19x |
+| **MobileNetV2 (FP32)** | 32 / 64 | **670.6** (47.72 ms) / **651.9** (98.17 ms) | 766.9 / 716.2 | **87.4% / 91.0%** *(较 Ph1 `+51%`)* | **5,411 / 10,806 MB** | 7,270.6 / 14,478.8 MB | **0.74x (`-25.6%` / `-3,673 MB`)** |
+| **MobileNetV2 (BF16)** | 32 / 64 | **1,327.6** (24.10 ms) / **1,316.1** (48.63 ms) | 1,176.7 / 1,092.8 | **1.13x / 1.20x (全线反超!)** | **2,737 / 5,452 MB** | 3,672.8 / 7,303.9 MB | **0.75x (`-25.4%` / `-1,852 MB`)** |
+| **MobileNetV2 (FP16)** | 32 / 64 | **1,332.2** (24.02 ms) / **1,333.0** (48.01 ms) | 1,411.4 / 1,408.8 | **94.4% / 94.6%** *(较 Ph1 **`2.05x`**)* | **2,737 / 5,452 MB** | 3,673.9 / 7,303.9 MB | **0.74x (`-25.4%` / `-1,852 MB`)** |
 
-#### (B) Phase 1 全栈优化后单卡全精度矩阵对比：NVIDIA GeForce RTX 5060 Laptop (8 GB, `allow_tf32=False`, 30 步稳定计时)
+#### (B) Phase 2 增量优化后单卡全精度矩阵对比：NVIDIA GeForce RTX 5060 Laptop (8 GB, `allow_tf32=False`)
 
-##### (B-1) CIFAR-10 (`32×32`) 全精度 × 全 Batch Size 对比（`FP32 / BF16 / FP16`, `--prefetch=true`）
+> 说明：本节 **(B)** 为 Phase 2（完成分块双向 Winograd `dW+dX`、大空间 `1×1` 零转置 GEMM、`BatchNorm2d` 内循环降 FP32 + 展平 `Pack128` 与低精度直出 FP32 `grad_weight` 优化后）在本地 **RTX 5060 Laptop GPU (8 GB, Driver 617.14)** 上的**最新实测结果**；上述 **(A)** 节为 `2 × RTX 5090` 上 Phase 1 归档实测，严格区分标注。
+
+##### (B-1) CIFAR-10 (`32×32`) 全精度 × Batch Size (`64 / 128 / 256`) 对比（`30` 步稳定计时，`--prefetch=true`）
 
 | 模型与精度 | BS | InfiniTrain `compute` / `e2e` (imgs/s) | PyTorch (`allow_tf32=False`, imgs/s) | **吞吐比例 (IT/PT)** | **InfiniTrain `used` (`reserved`)** | PyTorch `max_allocated` | **显存比例 (IT/PT)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **ResNet-18 (FP32)** | 32 | **1362.9 / 1370.0** | 1741.6 | **78.7%** | 362 / 363 MB | 303.1 MB | 1.19x |
-| **ResNet-18 (FP32)** | 64 | **1394.6 / 1387.2** | 1888.4 | **73.8%** | 608 MB | 462.7 MB | 1.31x |
-| **ResNet-18 (FP32)** | 128 | **1313.8 / 1277.8** | 1895.2 | **69.3%** | 1098 / 1100 MB | 747.7 MB | 1.47x |
-| **ResNet-18 (FP32)** | 256 | **1192.0 / 1109.1** | 1925.0 | **61.9%** | 2081 / 2084 MB | 1627.7 MB | 1.28x |
-| **ResNet-18 (BF16)** | 32 / 64 | **1625.6** / **1734.0** | 2985.0 / 4058.5 | 54.5% / 42.7% | **268 MB / 407 MB** | 220.6 / 291.4 MB | 1.21x / 1.40x |
-| **ResNet-18 (BF16)** | 128 / 256 | **1736.4 (e2e 1856.8)** / **1832.8** | 4433.8 / 4328.9 | 41.9% / 42.3% | **685 MB / 1244 MB** | 438.8 / 732.8 MB | 1.56x / 1.70x |
-| **ResNet-18 (FP16)** | 32 / 64 | **1765.6 (e2e 1774.5)** / **1901.2** | 2750.6 / 3842.0 | **64.5%** / **49.5%** | **268 MB / 407 MB** | 219.6 / 293.4 MB | 1.22x / 1.39x |
-| **ResNet-18 (FP16)** | 128 / 256 | **1914.4** / **1779.3 (e2e)** | 4505.1 / 4431.8 | 42.5% / 40.1% | **685 MB / 1244 MB** | 434.0 / 728.5 MB | 1.58x / 1.71x |
-| **MobileNetV2 (FP32)** | 32 | **872.1 / 884.7** | 1809.3 | **48.9%** | **456 MB** | 627.7 MB | **0.73x (`-27.3%`)** |
-| **MobileNetV2 (FP32)** | 64 | **945.3 / 919.9** | 2037.9 | **46.4%** | **895 MB** | 1217.2 MB | **0.74x (`-26.5%`)** |
-| **MobileNetV2 (FP32)** | 128 | **929.4 / 958.8** | 1957.8 | **49.0%** | **1774 MB** | 2387.5 MB | **0.74x (`-25.7%`)** |
-| **MobileNetV2 (FP32)** | 256 | **1102.1 / 921.3** | 1830.8 | **60.2%** | **3531 MB** | 4730.8 MB | **0.75x (`-25.4%`)** |
-| **MobileNetV2 (BF16)** | 32 / 64 | **924.7 (e2e)** / **1142.1 (e2e)** | 2276.9 / 2759.5 | 40.6% / 41.4% | **241 MB / 461 MB** | 385.8 / 725.7 MB | **0.62x / 0.64x (`-36.5%`)** |
-| **MobileNetV2 (BF16)** | 128 / 256 | **1217.6 (e2e)** / **1198.9 (e2e)** | 2821.6 / 2689.1 | 43.2% / 44.6% | **901 MB / 1781 MB** | 1408.3 / 2769.0 MB | **0.64x (`-36.0%`)** |
-| **MobileNetV2 (FP16)** | 32 / 64 | **929.0 (e2e)** / **1115.8 (compute)** | 2585.6 / 3355.3 | 35.9% / 33.3% | **241 MB / 461 MB** | 387.1 / 725.6 MB | **0.62x / 0.64x (`-36.5%`)** |
-| **MobileNetV2 (FP16)** | 128 / 256 | **1145.8*** *(Waterfall)* / **1229.7 (e2e)** | 4040.5 / 3801.3 | 28.4% / 32.4% | **901 MB / 1781 MB** | 1410.5 / 2769.2 MB | **0.64x (`-36.1%`)** |
+| **ResNet-18 (FP32)** | 64 | **1,540.4 / 1,459.6** | 1,810.3 | **85.1%** | 496 MB (576 MB) | 458.5 MB | 1.08x |
+| **ResNet-18 (FP32)** | 128 | 1,445.5 / **1,532.8** | 1,792.6 | **85.5%** | 786 MB (864 MB) | 749.4 MB | 1.05x |
+| **ResNet-18 (FP32)** | 256 | **1,915.8** / 1,428.4 | 1,830.9 | **1.05x (反超!)** | **1,457 MB** (1,536 MB) | 1,627.4 MB | **0.90x (`-10.5%`)** |
+| **ResNet-18 (BF16)** | 64 | 2,732.6 / **2,732.8** | 3,911.9 | **69.9%** | 330 MB (416 MB) | 295.2 MB | 1.12x |
+| **ResNet-18 (BF16)** | 128 / 256 | 2,881.4 (`e2e` **3,047.0**) / **2,897.2** | 4,011.9 / 4,115.9 | **75.9% / 70.4%** | 476 MB / 832 MB | 433.5 / 731.3 MB | 1.10x / 1.14x |
+| **ResNet-18 (FP16)** | 64 | 3,094.2 / **3,242.5** | 3,708.8 | **87.4%** | 330 MB (384 MB) | 292.7 MB | 1.13x |
+| **ResNet-18 (FP16)** | 128 / 256 | **3,481.7 (`e2e 3,430.8`)** / **3,365.3** | 4,355.4 / 4,131.3 | **79.9% / 81.5%** | 476 MB / 832 MB | 436.3 / 734.3 MB | 1.09x / 1.13x |
+| **MobileNetV2 (FP32)** | 64 | 1,412.6 / **1,446.7** | 1,896.2 | **76.3%** | **895 MB** (992 MB) | 1,216.7 MB | **0.74x (`-26.4%`)** |
+| **MobileNetV2 (FP32)** | 128 | **1,498.7** / 1,463.6 | 1,872.4 | **80.0%** | **1,774 MB** (1,824 MB) | 2,388.0 MB | **0.74x (`-25.7%`)** |
+| **MobileNetV2 (FP32)** | 256 | 1,476.6 / **1,828.4** | 1,697.0 | **1.08x (反超!)** | **3,531 MB** (3,744 MB) | 4,734.5 MB | **0.75x (`-25.4%`)** |
+| **MobileNetV2 (BF16)** | 64 | 1,799.9 / **1,960.9** | 2,352.4 | **83.4%** | **461 MB** (480 MB) | 724.0 MB | **0.64x (`-36.3%`)** |
+| **MobileNetV2 (BF16)** | 128 / 256 | **2,049.9** (`e2e 1,989.6`) / **1,743.9** | 2,631.1 / 2,440.5 | **77.9% / 71.5%** | **901 MB / 1,781 MB** | 1,408.8 / 2,766.3 MB | **0.64x (`-36.0% / -35.6%`)** |
+| **MobileNetV2 (FP16)** | 64 / 128 | **1,253.4** / **1,370.5** | 3,264.6 / 3,729.5 | 38.4% / 36.7% *(Waterfall 见下表)* | **461 MB / 901 MB** | 726.9 / 1,411.3 MB | **0.63x / 0.64x (`-36.6%`)** |
+| **MobileNetV2 (FP16)** | 256 | 1,398.4 / **1,770.5** | 3,526.7 | **50.2%** | **1,781 MB** (1,856 MB) | 2,767.8 MB | **0.64x (`-35.7%`)** |
 
-> \* 注：`it_bench_32.log` 连续突发测试中 `MobileNetV2 FP16 bs=128` 因笔记本 GPU 瞬时功耗墙抖动记录 `717.4 / 709.4 imgs/s`，而在紧随其后的独立冷间 1 秒间隔 `waterfall_ablation.log` (`Stage 8`) 中同配置稳定跑出 **`1145.8` (compute) / `1131.9` (e2e) imgs/s**；以上两者均为真实实测记录。
+##### (B-2) ImageNet Standard Stem (`224×224`, `--image_size=224 --cifar_stem_override=0`, `bs=32`, `20` 步)
 
-##### (B-2) ImageNet Standard Stem (`224×224`, `--image_size=224 --cifar_stem_override=0`, 20 步对比)
-
-| 模型与精度 | BS | InfiniTrain (imgs/s, step ms) | PyTorch (`allow_tf32=False`, imgs/s) | **吞吐比例 (IT/PT)** | **InfiniTrain `used` (`reserved`)** | PyTorch `max_allocated` | **显存优势 (IT vs PT)** |
+| 模型与精度 | BS | InfiniTrain Phase 2 (imgs/s, step ms) | PyTorch (`allow_tf32=False`, imgs/s) | **吞吐对比 (IT vs PT)** | **InfiniTrain `used` (`reserved`)** | PyTorch `max_allocated` | **显存优势 (IT vs PT)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **ResNet-18 (FP32)** | 32 | **292.3** (109.5 ms) | 559.4 (57.2 ms) | **52.3%** | 1013 MB (1152 MB) | 855.1 MB | 1.18x |
-| **ResNet-18 (FP32)** | 64 | **304.2** (210.4 ms) | 566.5 (113.0 ms) | **53.7%** | 1908 MB (2336 MB) | 1551.4 MB | 1.23x |
-| **ResNet-18 (BF16)** | 32 / 64 | **449.1** / **805.8** | 1069.2 / 1030.9 | **42.0% / 78.2%** | **668 MB / 1208 MB** | 530.3 / 914.5 MB | 1.26x / 1.32x |
-| **ResNet-18 (FP16)** | 32 / 64 | **484.0** / **475.9** | 1058.1 / 1054.6 | **45.7% / 45.1%** | **668 MB / 1208 MB** | 531.2 / 913.0 MB | 1.26x / 1.32x |
-| **MobileNetV2 (FP32)** | 16 | **74.9** (213.5 ms) | 161.5 (99.1 ms) | **46.4%** | **2714 MB** (2912 MB) | 3652.5 MB | **0.74x (`-25.7%` / `-938.5 MB`)** |
-| **MobileNetV2 (FP32)** | 32 | **76.3** (419.3 ms) | 103.6 (308.9 ms) | **73.6%** | **5411 MB** (5632 MB) | 7271.3 MB | **0.74x (`-25.6%` / `-1860 MB`)** |
-| **MobileNetV2 (BF16)** | 16 / 32 | **150.0** / **93.3** | — / 233.9 | — / 39.9% | **1379 MB / 2737 MB** | — / 3685.8 MB | **0.74x (`-25.7%` / `-948.8 MB`)** |
-| **MobileNetV2 (BF16)** | 64 | **102.2** (626.1 ms) | 154.2 (414.9 ms) | **66.3%** | **5452 MB** (5792 MB) | 7312.0 MB | **0.75x (`-25.4%` / `-1860 MB`)** |
-| **MobileNetV2 (FP16)** | 16 / 32 | **92.8** / **94.0** | — / 358.3 | — / 26.2% | **1379 MB / 2737 MB** | — / 3686.0 MB | **0.74x (`-25.7%` / `-949.0 MB`)** |
-| **MobileNetV2 (FP16)** | 64 | **92.4** (692.5 ms) | 156.9 (407.9 ms) | **58.9%** | **5452 MB** (5728 MB) | 7312.0 MB | **0.75x (`-25.4%` / `-1860 MB`)** |
+| **ResNet-18 (FP32)** | 32 | **332.6** (96.22 ms) | 540.7 (59.18 ms) | **61.5%** | 1,013 MB (1,152 MB) | 852.9 MB | 1.19x |
+| **ResNet-18 (BF16)** | 32 | **640.6** (49.96 ms, 较 Ph1 `+42.6%`) | 949.8 (33.69 ms) | **67.4%** | 615 MB (800 MB) | 529.7 MB | 1.16x |
+| **ResNet-18 (FP16)** | 32 | **799.3** (40.03 ms, 较 Ph1 **`+65.1%`**) | 961.0 (33.30 ms) | **83.2%** | 615 MB (800 MB) | 530.7 MB | 1.16x |
+| **MobileNetV2 (FP32)** | 32 | **126.1** (253.84 ms, 较 Ph1 `+65.3%`) | 21.9 (1,460.37 ms) | **5.76x (反超 PyTorch!)** | **5,411 MB** (5,888 MB) | 7,271.0 MB | **0.74x (`-25.6%` / `-1,860 MB`)** |
+| **MobileNetV2 (BF16)** | 32 | **265.8** (120.37 ms, 较 Ph1 **`+184.9%`**) | 169.0 (189.33 ms) | **1.57x (反超 PyTorch!)** | **2,737 MB** (2,912 MB) | 3,683.2 MB | **0.74x (`-25.7%` / `-946 MB`)** |
+| **MobileNetV2 (FP16)** | 32 | **189.3** (169.00 ms, 较 Ph1 **`+101.4%`**) | 334.2 (95.75 ms) | **56.6%** | **2,737 MB** (2,880 MB) | 3,685.0 MB | **0.74x (`-25.7%` / `-948 MB`)** |
 
-> 关键发现：在 **`224×224` 大特征图高分辨率下**，由于融合 `BN + ReLU6` 与独立激活输出复用，InfiniTrain 在 `MobileNetV2` 上的显存优势在 `FP32`/`BF16`/`FP16` 全系列稳定扩大至 **`-25.4% ~ -25.7%`**（`bs=32` FP32/AMP 分别比 PyTorch 少占 **`1860 MB`** 与 **`949 MB`**；而在 `bs=64 FP32` 下 PyTorch 已达 `14479 MB` 触发 8GB 显卡 WDDM 系统内存换页，吞吐骤降至 `1.26 imgs/s`）。
-
-可见：
-1. **100% 自研 CUDA 内核跨精度与多分辨率全面达标**：在 `32×32` 上，`ResNet-18 FP32` 达 PyTorch 吞吐的 **`61.9%~78.7%`**、`FP16` 峰值达 **`1914.4 imgs/s`**；`MobileNetV2 FP32` 达 **`46.4%~60.2%`**；在 `224×224` ImageNet 分辨率下 `ResNet-18` 达 **`42.0%~78.2%`**、`MobileNetV2` 达 **`46.4%~73.6%`**。
-2. **原生 AMP `BatchNorm2d` + 融合激活带来极致的双位数显存压缩**：`MobileNetV2` 在 `32×32 (bs=128)` 下混合精度峰值显存降至 **`901/903 MB`**（比 FP32 **`-49.4%`**，比同配置 PyTorch `FP16` 的 `1410.5 MB` 低 **`-36.0%`**）；`ResNet-18 (bs=128)` 降至 **`685/686 MB`**（较前版 `1134 MB` 下降 **`-39.5%`**）。
+> 关键发现（Phase 2 跃升）：
+> 1. **ResNet-18 `32×32` `bs=128` `FP16` 吞吐由 Phase 1 的 `1,809~1,914 imgs/s` 跃升至 `3,481.7 imgs/s`（`+81.9%`），`bs=256 FP32` 以 `1,915.8 imgs/s` 直接反超 PyTorch (`1,830.9`)**，同时显存反比降至 `0.90x`；`ResNet-18 FP16 (bs=128)` 稳态显存由 `685 MB` 进一步降至 **`476 MB`**（分块 Winograd 显存封顶收益）；
+> 2. **MobileNetV2 `224×224` 大特征图下**，由于零转置 `1×1` GEMM 与向量化 BN 优化，**`FP32 (126.1 vs 21.9)` 达到同机 PyTorch 的 `5.76x`，`BF16 (265.8 vs 169.0)` 达到同机 PyTorch 的 `1.57x`**，且显存持续稳定少占 **`25.6%~25.7%`**！
 
 ---
 
@@ -381,88 +385,93 @@
 
 1. **8 级全栈 Waterfall 系统优化消融对比（`bs=128`, `INFINITRAIN_CONV2D_ALGO` × `INFINITRAIN_FUSE_BN_ACT` × `--prefetch` × AMP）**：
 
-   ##### (a) 赛题目标平台 `1 × RTX 5090` 实测（凸显高算力 GPU 下 Pinned `AsyncBatchPrefetcher` `4.37x` 隐藏瓶颈）
+   ##### (a) 赛题目标平台 `1 × RTX 5090` Phase 2 实测（含双向分块 Winograd `dX+dW` 与零转置 `1×1`）
 
 | 优化阶段 | 核心配置 | ResNet-18 `compute` / `e2e` (imgs/s) | ResNet-18 加速比 / 显存 | MobileNetV2 `compute` / `e2e` (imgs/s) | MobileNetV2 加速比 / 显存 |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`1_naive`** | 直接 6 重循环核 + 无融合/无预取 FP32 | 198.0 / 197.5 (648.0 ms) | `1.0x` / 682 MB | 831.0 / 823.6 (155.4 ms) | `1.0x` / 1,640 MB |
-| **`2_strided_gemm`** | 逐样本 `batch_count=N` im2col FP32 | 3,580.4 / 1,422.4 | `18.1x` / 1,385 MB | 5,571.5 / 1,390.8 | `6.7x` / 1,768 MB |
-| **`3_gemm`** | 合并 `CNHW` + 无 Bank Conflict 转置 | 5,126.8 / 1,372.6 | `25.9x` / 1,002 MB | 4,875.6 / 1,387.0 | `5.9x` / 1,784 MB |
-| **`4_winograd_unfused`** | 自研 `Winograd F(2x2,3x3)` + 未融合/无预取 | **6,345.9** / 1,518.8 | `32.1x` / 1,098 MB | 4,508.2 / 1,283.3 | `5.4x` / 1,784 MB |
-| **`5_winograd_fused`** | 开启 `INFINITRAIN_FUSE_BN_ACT=1`（无预取） | **6,422.5** / 1,482.3 | `32.4x` / 1,098 MB | **5,069.1 (`+12.4%`)** / 1,364.7 | `6.1x` / 1,774 MB |
-| **`6_winograd_fused_pref`** | **+ Pinned 双缓冲 `AsyncBatchPrefetcher`** | 6,403.3 / **6,474.4 (`4.37x e2e!`)** | **`32.8x` / 1,100 MB** | 5,054.5 / **5,048.8 (`3.70x e2e!`)** | **`6.1x` / 1,775 MB** |
-| **`7_amp_bf16`** | **+ 原生 `BF16` Tensor Core & AMP 融合 BN** | **10,492.9 / 10,489.8** | **`53.1x` / 685 MB** | **6,969.4 / 6,961.6** | **`8.5x` / 901 MB** |
-| **`8_amp_fp16_scaler`** | **+ 原生 `FP16` Tensor Core + `GradScaler`** | **10,872.5 / 10,590.8** (11.77 ms) | **`55.0x` / 685 MB** | **6,832.1** / 4,687.7 | **`8.3x` / 901 MB** |
+| **`1_naive`** | 直接 6 重循环核 + 无融合/无预取 FP32 | 197.5 / 197.1 (648.0 ms) | `1.0x` / 682 MB | 856.0 / 855.6 (149.5 ms) | `1.0x` / 1,640 MB |
+| **`2_strided_gemm`** | 逐样本 `batch_count=N` im2col FP32 | 3,749.3 / 3,745.2 | `19.0x` / 1,385 MB | 8,605.3 / 8,596.9 | `10.1x` / 1,768 MB |
+| **`3_gemm`** | 合并 `CNHW` + 无 Bank Conflict 转置 | 5,771.9 / 5,775.7 | `29.3x` / 1,002 MB | 7,006.8 / 6,949.8 | `8.2x` / 1,784 MB |
+| **`4_winograd_unfused`** | 双向分块 `Winograd (dX+dW)` + 零转置 `1×1` + 未融合 | **7,197.8** / 7,183.2 | `36.4x` / **786 MB** | 7,405.2 / 7,310.9 | `8.7x` / 1,784 MB |
+| **`5_winograd_fused`** | 开启 `INFINITRAIN_FUSE_BN_ACT=1`（无预取） | **7,286.1** / 7,248.8 | `36.9x` / 786 MB | **7,871.1** / 7,852.1 | `9.2x` / 1,774 MB |
+| **`6_winograd_fused_pref`** | **+ Pinned 双缓冲 `AsyncBatchPrefetcher`** | 7,288.4 / **7,397.6** | **`37.5x` / 788 MB** | 7,868.3 / **7,864.0** | **`9.2x` / 1,775 MB** |
+| **`7_amp_bf16`** | **+ 原生 `BF16` Tensor Core & AMP 融合 BN** | **18,128.5 / 18,139.1** | **`92.0x` / 476 MB** | **14,725.7 / 14,735.1** | **`17.2x` / 901 MB** |
+| **`8_amp_fp16_scaler`** | **+ 原生 `FP16` Tensor Core + `GradScaler`** | **20,049.6 / 19,269.6** (6.38 ms) | **`101.5x` / 476 MB** | **14,077.1** / 10,397.2 | **`16.4x` / 901 MB** |
 
-   ##### (b) 本地开发平台 `1 × RTX 5060 Laptop` 实测（含 `-DUSE_CUDNN=ON` 同机参考对照）
+   ##### (b) 本地开发平台 `1 × RTX 5060 Laptop` Phase 2 实测（含双向分块 Winograd `dX+dW` 与零转置 `1×1`）
 
 | 优化阶段 | 核心配置 | ResNet-18 `compute` / `e2e` (imgs/s) | ResNet-18 加速比 / 显存 | MobileNetV2 `compute` / `e2e` (imgs/s) | MobileNetV2 加速比 / 显存 |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **`1_naive`** | 直接 6 重循环核 + 无融合/无预取 FP32 | 26.9 / 27.1 (4752 ms) | `1.0x` / 682 MB | 124.7 / 123.0 (1027 ms) | `1.0x` / 1640 MB |
-| **`2_strided_gemm`** | 逐样本 `batch_count=N` im2col FP32 | 552.2 / 549.4 (231.8 ms) | `20.5x` / 1385 MB | 929.7 / 924.8 (137.7 ms) | `7.5x` / 1768 MB |
-| **`3_gemm`** | 合并 `CNHW` + 无 Bank Conflict `32x33` 转置 FP32 | 898.3 / 871.4 (142.5 ms) | `33.4x` / 1002 MB | 911.0 / 945.0 (135.5 ms) | `7.7x` / 1784 MB |
-| **`4_winograd_unfused`** | 自研 `Winograd F(2x2,3x3)` + 未融合 + 无预取 | **1179.3 / 1144.0** (108.5 ms) | **`43.8x`** / 1098 MB | 923.6 / 913.3 (138.6 ms) | `7.4x` / 1784 MB |
-| **`5_winograd_fused`** | 开启 `INFINITRAIN_FUSE_BN_ACT=1`（无预取） | 1162.2 / 1113.2 (110.1 ms) | `43.2x` / 1098 MB | **962.6** / 922.2 (133.0 ms) | `7.7x` / 1774 MB |
-| **`6_winograd_fused_pref`** | **+ Pinned 双缓冲 `AsyncBatchPrefetcher`** | 1111.1 / **1158.1** (110.5 ms) | `42.7x` / 1098 MB | **974.8 / 978.4** (130.8 ms) | **`8.0x`** / 1774 MB |
-| **`7_amp_bf16`** | **+ 原生 `BF16` Tensor Core `Winograd` & AMP 融合 BN** | **1780.9 / 1869.2** (68.5 ms) | **`69.0x` / 685 MB** | **1132.8 / 1125.1** (113.0 ms) | **`9.1x` / 901 MB** |
-| **`8_amp_fp16_scaler`** | **+ 原生 `FP16` Tensor Core + `GradScaler`** | **1809.3 / 1834.8** (69.8 ms) | **`67.7x` / 685 MB** | **1145.8 / 1131.9** (111.7 ms) | **`9.2x` / 901 MB** |
+| **`1_naive`** | 直接 6 重循环核 + 无融合/无预取 FP32 | 25.5 / 24.6 (5,026.1 ms) | `1.0x` / 682 MB | 115.8 / 116.2 (1,105.5 ms) | `1.0x` / 1,640 MB |
+| **`2_strided_gemm`** | 逐样本 `batch_count=N` im2col FP32 | 525.3 / 614.2 (243.7 ms) | `20.6x` / 1,385 MB | 1,300.6 / 1,249.4 (98.4 ms) | `11.2x` / 1,768 MB |
+| **`3_gemm`** | 合并 `CNHW` + 无 Bank Conflict `32x33` 转置 FP32 | 898.9 / 874.5 (142.4 ms) | `35.3x` / 1,002 MB | **2,189.4** / 1,321.7 (58.5 ms) | `18.9x` / 1,784 MB |
+| **`4_winograd_unfused`** | 双向分块 `Winograd (dX+dW)` + 零转置 `1×1` + 未融合 | **1,443.5 / 1,417.7** (88.7 ms) | **`56.6x` / 786 MB** | 1,374.5 / 1,360.3 (93.1 ms) | `11.9x` / 1,784 MB |
+| **`5_winograd_fused`** | 开启 `INFINITRAIN_FUSE_BN_ACT=1`（无预取） | 1,479.6 / **2,556.1** (86.5 ms) | `58.0x` / 786 MB | **1,518.9 / 1,518.6** (84.3 ms) | `13.1x` / 1,774 MB |
+| **`6_winograd_fused_pref`** | **+ Pinned 双缓冲 `AsyncBatchPrefetcher`** | 1,467.3 / **1,478.7** (87.2 ms) | **`57.5x` / 786 MB** | 1,506.3 / **1,532.2** (85.0 ms) | **`13.2x` / 1,774 MB** |
+| **`7_amp_bf16`** | **+ 原生 `BF16` Tensor Core `Winograd` & AMP 融合 BN** | **2,899.9 / 2,831.1** (44.1 ms) | **`113.7x` / 476 MB** | **2,066.2 / 2,124.3** (62.0 ms) | **`18.3x` / 901 MB** |
+| **`8_amp_fp16_scaler`** | **+ 原生 `FP16` Tensor Core + `GradScaler`** | **3,417.7 / 3,313.3** (37.5 ms) | **`134.0x` / 476 MB** | **2,002.8 / 2,104.6** (63.9 ms) | **`18.1x` / 901 MB** |
 
-   > 另在 Phase 0 同机对比可选 `-DUSE_CUDNN=ON` 参考核（`ResNet-18 FP32 = 1296.3 imgs/s`、`MobileNetV2 FP32 = 1246.1 imgs/s`），可见自研 Winograd + GEMM 体系已达到闭源厂商库 `~93%` 量级；且在 Phase 1 启用原生 AMP `BatchNorm2d` 后，`ResNet-18` 峰值较 `naive` 加速达 **`69.0x`**、显存压降至 **`685 MB`**，`MobileNetV2` 显存同步从 **`1784 MB` 骤降至 `901 MB` (`-49.5%`)**。
+   > 相较 Phase 1（`1,809.3 imgs/s` / `1,145.8 imgs/s`），Phase 2 `Stage 8` 在 `RTX 5060` 上将 `ResNet-18 FP16` 吞吐拉升 **`+88.9%` (`3,417.7 imgs/s`, 较 `naive` 加速 `134.0x`)** 并把显存从 `685 MB` 再压至 **`476 MB`**；`MobileNetV2 BF16/FP16` `e2e` 分别达到 **`2,124.3` / `2,104.6 imgs/s`**（较 Phase 1 **`+88.8%` / `+85.9%`**）。
 2. **PyTorch / InfiniTrain `.safetensors`、原生 `CKPT` 与 `ITVT` 三格式权重互导评测（`--export_weights` / `--save` -> `--eval_only`）**：  
    支持将 PyTorch `state_dict` 直接导出为标准 HuggingFace **`.safetensors`**、InfiniTrain `Checkpoint::SaveStateDictFile` 原生 **`.ckpt`**（Magic `0x54504B43`）与 `.bin` (`ITVT`) 格式，亦支持训练结束后直接导出 `.safetensors` 权重：
    - PyTorch -> InfiniTrain `.safetensors`：导出 `ResNet-18` 全部 122 个参数与 BN 缓冲张量至 `.safetensors`，经 `./build/cuda/cifar10 --eval_only --load=...safetensors` 零依赖原生加载推理通过，并在 `safetensors_float32/bfloat16/float16` 中通过严格训练态梯度与参数更新对齐；
    - InfiniTrain 20-Epoch 训练 Checkpoint 导出与评估精确复现，其中 `MobileNetV2 FP16 + GradScaler` Epoch 10 完整存档（`473 tensor shards` + `grad_scaler.ckpt`）加载恢复训练 Epoch 11 实现与不中断长训小数点后 4 位 **100% 重合**（`train_loss=0.4610, test_loss=0.4644, test_acc=83.71%`）。
 3. **纯训练稳态 `PROFILE_MODE=ON` 算子耗时占比与融合收益实测（`50` 个纯训练步，`bs=128`，跳过预热且零 Eval 污染）**：
 
-   ##### (a) 赛题目标平台 `1 × RTX 5090` 实测（基于 `results_5090/prof_*.report.rank0`）
+   ##### (a) 赛题目标平台 `1 × RTX 5090` Phase 2 实测（基于 `results_5090/prof_*.report.rank0`）
 
-| 模型与配置 (`bs=128`, 5090) | 峰值显存 | 总设备耗时 (`50` 步) | 算子耗时构成 TOP 5（基于 `prof_*.report.rank0`） | 关键剖析结论 |
+| 模型与配置 (`bs=128`, 5090 Phase 2) | 峰值 `reserved` | 总设备耗时 (`50` 步) | 算子耗时构成 TOP 5（基于 `prof_*.report.rank0`） | 关键剖析结论（对比 Phase 1 5090） |
 | :--- | :---: | :---: | :--- | :--- |
-| **`ResNet-18 FP32`** | 1,152 MB | 1,170.2 ms | `Conv2dBwd` **52.67%**、`Conv2dFwd` **17.35%**、`BnBwd` **10.58%**、`BnFwd` **7.76%**、`Add` **4.85%** | `Conv2d` 占设备计算主导 (`70.02%`)，`ReLUFwd/Bwd` 合计仅 `3.41%` |
-| **`ResNet-18 FP16 + GradScaler`** | **768 MB** | **741.4 ms (`-36.7%`)** | `Conv2dBwd` **39.83%**、`Conv2dFwd` **18.47%**、`BnBwd` **16.87%**、`BnFwd` **8.14%**、`AddFwd` **5.38%**（`Cast` 3.88%，`GradUnscale` 1.27%） | Tensor Core 混合精度将总设备耗时压低 **36.7%**，`GradScaler` 仅占 `1.27%` |
-| **`MobileNetV2 FP32 (未融合)`** | 1,824 MB | 1,974.5 ms | `Conv2dBwd` **35.95%**、`BnBwd` **20.04%**、`BnFwd` **12.30%**、`Conv2dFwd` **11.34%**、`ReLU6Bwd` **8.61%**、`ReLU6Fwd` **7.98%** | `ReLU6Fwd+Bwd`（3,500 次核调用，327.5 ms）占设备耗时 **16.59%**，BN+Act 达 **48.93%** |
-| **`MobileNetV2 FP32 (BN+ReLU6 融合)`** | 1,792 MB | **1,809.6 ms (`-8.4%`)** | `Conv2dBwd` **39.26%**、`BnBwd` **20.70%**、`BnFwd` **17.79%**、`Conv2dFwd` **17.71%**、**`ReLU6Fwd/Bwd = 0%`** | **消除全部 3,500 次独立 `ReLU6` 调用**，BN+Act 设备耗时从 966.2 ms 降至 **696.5 ms (`-27.9%`)** |
-| **`MobileNetV2 FP16 + 融合 BN+ReLU6`** | **928 MB** | **1,227.2 ms (`-37.9%`)** | `Conv2dBwd` **34.81%**、`BnBwd` **26.55%**、`BnFwd` **16.64%**、`Conv2dFwd` **12.18%**（`Cast` 2.30%，`SGD` 2.21%，`GradUnscale` 1.54%） | 融合 + Tensor Core + 原生 16-bit BN 将总耗时较未融合 FP32 压低 **37.9%**，显存砍半！ |
+| **`ResNet-18 FP32`** | **800 MB** (`-352 MB`) | **1,068.0 ms (`-8.7%`)** | `Conv2dBwd` **59.94%**、`Conv2dFwd` **17.74%**、`BnFwd` **5.94%**、`AddFwd` **3.61%**、`BnBwd` **3.39%** | 分块 Winograd 将显存压低 **30.6%**；`BnBwd` 耗时降至 **`36.2 ms` (`3.39%`)** |
+| **`ResNet-18 FP16 + GradScaler`** | **512 MB** (`-256 MB`) | **429.8 ms (`-42.0%`)** | `Conv2dBwd` **43.54%**、`Conv2dFwd` **22.59%**、`BnBwd` **8.04%**、`BnFwd` **5.73%**、`AddFwd` **3.49%**（`Unscale` 2.20%） | Winograd `dW` + 16-bit Tensor Core 较 Ph1 (`741.4 ms`) 再压 **`-42.0%`**，显存仅 `512 MB` |
+| **`MobileNetV2 FP32 (未融合)`** | 1,824 MB | **1,414.3 ms (`-28.4%`)** | `Conv2dBwd` **41.35%**、`Conv2dFwd` **13.25%**、`BnBwd` **11.25%**、`BnFwd` **10.75%**、`ReLU6Fwd/Bwd` **18.38%** | `ReLU6Fwd+Bwd`（3,500 次核调用，260.0 ms）仍空耗 **18.38%** 设备时间 |
+| **`MobileNetV2 FP32 (BN+ReLU6 融合)`** | 1,792 MB | **1,173.3 ms (`-35.2%`)** | `Conv2dBwd` **47.45%**、`Conv2dFwd` **20.27%**、`BnFwd` **15.36%**、`BnBwd` **10.50%**、**`ReLU6Fwd/Bwd = 0%`** | **消除全部 3,500 次独立 `ReLU6` 调用**，BN+Act 设备耗时较未融合再降 **46.9%**（303.5 ms） |
+| **`MobileNetV2 FP16 + 融合 BN+ReLU6`** | **928 MB** | **673.7 ms (`-45.1%`)** | `Conv2dBwd` **38.86%**、`Conv2dFwd` **19.19%**、`BnFwd` **18.16%**、`BnBwd` **8.72%**、`SGD` **3.98%** | 较 Phase 1 `1,227.2 ms` 再降 **`45.1%`**（较未融合 FP32 总降 `-52.4%`），显存 **`928 MB`**！ |
 
-   ##### (b) 本地开发平台 `1 × RTX 5060 Laptop` 实测（基于 `prof_*.report.rank0`）
+   ##### (b) 本地开发平台 `1 × RTX 5060 Laptop` Phase 2 实测（基于最新 `prof_*.report.rank0`）
 
-| 模型与配置 (`bs=128`) | 峰值显存 | 总设备耗时 (`50` 步) | 算子耗时构成 TOP 5（基于 `prof_*.report.rank0`） | 关键剖析结论 |
+| 模型与配置 (`bs=128`, 5060 Phase 2) | 峰值 `reserved` | 总设备耗时 (`50` 步) | 算子耗时构成 TOP 5（基于 `prof_*.report.rank0`） | 关键剖析结论（对比 Phase 1 5060） |
 | :--- | :---: | :---: | :--- | :--- |
-| **`ResNet-18 FP32`** | 1152 MB | 6,933.9 ms | `Conv2dBwd` **48.83%**、`Conv2dFwd` **18.57%**、`BnBwd` **9.47%**、`BnFwd` **7.75%**、`AddFwd/Bwd` **7.60%** | `Conv2d` 占计算绝对主导（67.40%），`ReLUFwd/Bwd` 合计仅 4.72% |
-| **`ResNet-18 FP16 + GradScaler`** | **768 MB** | **4,121.4 ms (`-40.6%`)** | `Conv2dBwd` **46.27%**、`Conv2dFwd` **19.29%**、`BnBwd` **13.59%**、`AddFwd` **5.47%**、`BnFwd` **5.24%**（`Cast` 2.77%，`GradUnscale` 1.51%） | Tensor Core 混合精度将总设备耗时压低 **40.6%**，`GradScaler` 仅占 `1.51%` |
-| **`MobileNetV2 FP32 (未融合)`** | 1824 MB | 11,945.9 ms | `Conv2dBwd` **29.68%**、`BnBwd` **19.92%**、`BnFwd` **14.05%**、`ReLU6Fwd` **12.42%**、`Conv2dFwd` **10.59%**、`ReLU6Bwd` **10.41%** | `ReLU6Fwd+Bwd`（3,500 次核调用）空耗 **22.83%** 设备时间，BN+Act 合计 **56.80%** |
-| **`MobileNetV2 FP32 (BN+ReLU6 融合)`** | 1792 MB | **10,868.5 ms (`-9.0%`)** | `Conv2dBwd` **32.63%**、`BnFwd` **22.91%**、`Conv2dFwd` **20.17%**、`BnBwd` **20.14%**、**`ReLU6Fwd/Bwd = 0%`** | **消除全部 3,500 次独立 `ReLU6` 调用**，BN+Act 设备耗时从 6,785.4 ms 降至 **4,678.9 ms (`-31.0%`)** |
-| **`MobileNetV2 FP16 + 融合 BN+ReLU6`** | **928 MB** | **8,139.8 ms (`-31.9%`)** | `Conv2dBwd` **35.66%**、`BnBwd` **20.37%**、`BnFwd` **17.91%**、`Conv2dFwd` **16.55%**（`SGD`+`Unscale` 3.54%，`Cast` 1.42%） | 融合 + Tensor Core + 原生 16-bit BN 将总耗时较 FP32 未融合压低 **31.9%**，显存砍半！ |
+| **`ResNet-18 FP32`** | **800 MB** (`-352 MB`) | **5,129.5 ms (`-26.0%`)** | `Conv2dBwd` **45.13%**、`Conv2dFwd` **22.49%**、`BnFwd` **9.26%**、`AddFwd` **6.70%**、`AddBwd` **4.79%** | `BnBwd` 由 9.47% 骤降至 **`3.87%` (198.4 ms)**；分块 Winograd 显存降 **30.6%** |
+| **`ResNet-18 FP16 + GradScaler`** | **512 MB** (`-256 MB`) | **2,391.4 ms (`-42.0%`)** | `Conv2dBwd` **38.71%**、`Conv2dFwd` **25.57%**、`BnBwd` **8.10%**、`AddFwd` **6.32%**、`BnFwd` **5.35%**（`GradUnscale` 2.51%） | Winograd `dW` 使 `Conv2dBwd` 从 ~1,907 ms 腰斩至 **`925.8 ms` (`-51.5%`)** |
+| **`MobileNetV2 FP32 (未融合)`** | 1,824 MB | **9,232.0 ms (`-22.7%`)** | `Conv2dBwd` **27.87%**、`ReLU6Fwd` **16.21%**、`BnFwd` **14.34%**、`Conv2dFwd` **12.80%**、`ReLU6Bwd` **12.74%** | 展平 `Pack128` + 内循环降 FP32 使整体计算先降 **22.7%**；`ReLU6` 仍空耗 28.95% |
+| **`MobileNetV2 FP32 (BN+ReLU6 融合)`** | 1,792 MB | **7,057.0 ms (`-23.6%`)** | `Conv2dBwd` **33.44%**、`Conv2dFwd` **26.82%**、`BnFwd` **23.78%**、`BnBwd` **10.39%**、**`ReLU6Fwd/Bwd = 0%`** | **消除 3,500 次 `ReLU6` 调用**，BN+Act 设备耗时从 `5,135.6 ms` 降至 **`2,411.1 ms` (`-53.1%`)** |
+| **`MobileNetV2 FP16 + 融合 BN+ReLU6`** | **928 MB** | **4,396.3 ms (`-46.0%`)** | `Conv2dBwd` **36.19%**、`BnFwd` **24.06%**、`Conv2dFwd` **21.89%**、`BnBwd` **5.66%**（`SGD` 3.02%，`Unscale` 2.70%） | `BnBwd` 降至 **`248.8 ms` (`5.66%`)**；较 Phase 1 `8,139.8 ms` 提速 **`1.85x`** |
 
 ---
 
 ### 3.5 双卡 2 × RTX 5090 NCCL DDP 加速比、收敛与一键全量复现脚本
 
-> 注：下表全部数据均为 Phase 1 全栈优化后在 **2 × NVIDIA GeForce RTX 5090 (32 GB × 2)** 上执行 **`bash example/cifar10/scripts/run_5090_full_suite.sh`** 实测采集。在跨 CPU Socket（`Bus 21` / `Bus 81`）+ NVIDIA 610.43 驱动环境下，容器自带 `libnccl 2.25.1` 的 `SHM/direct/direct` P2P 路径存在 `enqueue.cc:1500 invalid argument` 驱动兼容问题（即使 PyTorch 原生 `torch.cuda.nccl.all_reduce` 同样触发）；加载 `nvidia-nccl-cu12` wheel 并设置 `NCCL_P2P_DIRECT_DISABLE=1 NCCL_IB_DISABLE=1` 后，2 卡 NCCL 零改码即全速跑通（`run_5090_full_suite.sh` 已内置全自动探测与库路径挂载）。
+> 注：下表全部数据均为 **Phase 2 全栈优化后在 2 × NVIDIA GeForce RTX 5090 (32 GB × 2)** 上执行 **`bash example/cifar10/scripts/run_5090_full_suite.sh`** 最新实测采集（已于 `5090_results_phase2.tar.gz` 完整归档）。在跨 CPU Socket（`Bus 21` / `Bus 81`）+ NVIDIA 610.43 驱动环境下，容器内置的旧版 `libnccl 2.25.1` 缺少 Blackwell `sm_120` 核且存在 P2P 兼容异常；加载 `nvidia-nccl-cu12` (`2.30`) 共享库后，双卡 `FP32`、`BF16` 与 `FP16 + GradScaler` 全链路均零报错跑通。
 
-#### (1) 1-GPU vs 2-GPU NCCL DDP 吞吐扩展性（Phase 1 全栈优化, `--bench_steps=30`）
+#### (1) 1-GPU vs 2-GPU NCCL DDP 吞吐扩展性（Phase 2 全栈优化, `--bench_steps=30`）
 
-| 模型与精度 | 扩展模式 | 1 × RTX 5090 吞吐 | **2 × RTX 5090 DDP 吞吐 (`compute` / `e2e`)** | **双卡加速比（参考线 `>= 1.5x`）** | 并行扩展效率 | 每卡 `peak_used` (`compute`/`e2e`) |
+| 模型与精度 | 扩展模式 | 1 × RTX 5090 吞吐 | **2 × RTX 5090 DDP 吞吐 (`compute` / `e2e`)** | **双卡加速比 / 对比单卡 PT** | 并行扩展效率 | 每卡 `peak_used` (`compute`/`e2e`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **ResNet-18 (FP32)** | Strong (`1×128` vs `2×64`) | 6,417.0 / 6,473.0 | **11,052.5** / **11,024.4 imgs/s** (11.58 ms) | **`1.72x`**（相对 `1×64` 为 `1.86x`；**超单卡 PyTorch `1.04x`**） | **86.1%** | 633 / 634 MB |
-| **ResNet-18 (FP32)** | Weak (`1×128` vs `2×128`) | 6,417.0 / 6,473.0 | **12,535.1** / 12,390.9 imgs/s (20.42 ms) | **`1.95x`**（**反超单卡 PyTorch `1.24x`！**） | **97.7%** | 1,130 / 1,131 MB |
-| **ResNet-18 (FP32)** | Weak (`1×256` vs `2×256`) | 6,391.7 / 6,347.6 | **12,435.3** / 12,384.4 imgs/s (41.17 ms) | **`1.95x`** | **97.3%** | 2,123 / 2,126 MB |
-| **ResNet-18 (BF16)** | Strong (`1×128` vs `2×64`) | 10,489.5 / 10,494.5 | 16,551.9 / **16,740.9 imgs/s** (7.65 ms) | **`1.60x`**（相对 `1×64` 为 `1.65x`） | 79.8% | 443 / 444 MB |
-| **ResNet-18 (BF16)** | Weak (`1×128` vs `2×128`) | 10,489.5 / 10,494.5 | 19,541.7 / **19,544.3 imgs/s** (13.10 ms) | **`1.86x`** | **93.1%** | 724 / 726 MB |
-| **ResNet-18 (BF16)** | Weak (`1×256` vs `2×256`) | 10,307.2 / 10,450.0 | **20,654.1** / 20,553.6 imgs/s (24.79 ms) | **`2.00x` (`compute`) / `1.97x` (`e2e`)** | **98.3%~100%** | 1,287 / 1,290 MB |
-| **MobileNetV2 (FP32)** | Strong (`1×128` vs `2×64`) | 5,070.7 / 5,003.8 | **8,379.4** / 8,232.3 imgs/s (15.28 ms) | **`1.65x`**（相对 `1×64` 为 `1.87x`；显存 **-27% vs PyTorch**） | 82.6% | **904 / 905 MB** |
-| **MobileNetV2 (FP32)** | Weak (`1×128` vs `2×128`) | 5,070.7 / 5,003.8 | **9,742.9** / 9,527.3 imgs/s (26.28 ms) | **`1.92x`** | **96.1%** | 1,782 / 1,784 MB |
-| **MobileNetV2 (FP32)** | Weak (`1×256` vs `2×256`) | 5,268.6 / 5,209.7 | **10,253.1** / 10,171.6 imgs/s (49.94 ms) | **`1.95x`** | **97.3%** | 3,539 / 3,542 MB |
-| **MobileNetV2 (BF16)** | Strong (`1×128` vs `2×64`) | 6,968.1 / 6,484.8 | **11,672.5** / 11,669.0 imgs/s (10.97 ms) | **`1.68x` (`compute`) / `1.80x` (`e2e`)** | 83.8% | **470 / 470 MB** |
-| **MobileNetV2 (BF16)** | Weak (`1×128` vs `2×128`) | 6,968.1 / 6,484.8 | 13,303.0 / **13,347.4 imgs/s** (19.18 ms) | **`1.91x` (`compute`) / `2.06x` (`e2e`)** | **95.5%+** | **910 / 911 MB** |
-| **MobileNetV2 (BF16)** | Weak (`1×256` vs `2×256`) | 7,280.0 / 7,311.4 | **14,175.4** / 14,143.1 imgs/s (36.12 ms) | **`1.95x`** | **97.4%** | **1,790 / 1,793 MB** |
+| **ResNet-18 (FP32)** | Strong (`1×128` vs `2×64`) | 7,323.3 / 7,420.0 | **12,328.0 / 12,362.9 imgs/s** (10.35 ms) | **`1.68x`**（**超单卡 PT `1.18x`**） | **84.2%** | 521 / 522 MB |
+| **ResNet-18 (FP32)** | Weak (`1×128` vs `2×128`) | 7,323.3 / 7,420.0 | **14,282.6** / 14,268.4 imgs/s (17.92 ms) | **`1.95x`**（**超单卡 PT `1.42x`**） | **97.5%** | 818 / 819 MB |
+| **ResNet-18 (FP32)** | Weak (`1×256` vs `2×256`) | 7,253.0 / 7,178.4 | **14,117.2** / 13,955.9 imgs/s (36.27 ms) | **`1.95x`**（**超单卡 PT `1.43x`**） | **97.3%** | 1,499 / 1,502 MB |
+| **ResNet-18 (BF16)** | Strong (`1×128` vs `2×64`) | 18,162.7 / 18,170.8 | **22,618.9 / 22,509.6 imgs/s** (5.66 ms) | **`1.25x`**（**超单卡 `1×64` PT `3.62x`!**） | **62.3%** | 367 / 368 MB |
+| **ResNet-18 (BF16)** | Weak (`1×128` vs `2×128`) | 18,162.7 / 18,170.8 | **30,204.2 / 30,094.8 imgs/s** (8.48 ms) | **`1.66x`**（**超单卡 PT `1.82x`!**） | **83.1%** | 516 / 517 MB |
+| **ResNet-18 (BF16)** | Weak (`1×256` vs `2×256`) | 18,883.8 / 18,841.2 | **34,958.0 / 34,949.2 imgs/s** (14.65 ms) | **`1.85x`**（**超单卡 PT `1.63x`**） | **92.6%** | 874 / 877 MB |
+| **ResNet-18 (FP16)** | Strong (`1×128` vs `2×64`) | 20,106.1 / 19,443.6 | **22,855.8** / 17,316.1 imgs/s (5.60 ms) | `1.14x`（**超单卡 `1×64` PT `2.98x`!**） | 56.8% | 367 / 368 MB |
+| **ResNet-18 (FP16)** | Weak (`1×128` vs `2×128`) | 20,106.1 / 19,443.6 | **32,540.0** / 24,576.2 imgs/s (7.87 ms) | **`1.62x`**（**超单卡 PT `2.69x`!**） | **80.9%** | 516 / 517 MB |
+| **ResNet-18 (FP16)** | Weak (`1×256` vs `2×256`) | 21,730.3 / 19,307.9 | **39,455.5** / 30,450.8 imgs/s (12.98 ms) | **`1.82x`**（**超单卡 PT `2.50x`!**） | **90.8%** | 874 / 877 MB |
+| **MobileNetV2 (FP32)** | Strong (`1×128` vs `2×64`) | 7,880.8 / 7,898.2 | **12,542.1 / 12,603.0 imgs/s** (10.16 ms) | **`1.60x`**（**超 `1×64` PT `2.17x`**, 显存 `-27%`） | **79.8%** | **904 / 905 MB** |
+| **MobileNetV2 (FP32)** | Weak (`1×128` vs `2×128`) | 7,880.8 / 7,898.2 | **15,033.3 / 14,938.9 imgs/s** (17.03 ms) | **`1.91x`**（**超单卡 PT `1.63x`**） | **95.4%** | 1,782 / 1,784 MB |
+| **MobileNetV2 (FP32)** | Weak (`1×256` vs `2×256`) | 8,353.5 / 8,361.6 | **15,975.8 / 16,063.7 imgs/s** (31.87 ms) | **`1.92x`**（**超单卡 PT `1.68x`**） | **96.1%** | 3,539 / 3,542 MB |
+| **MobileNetV2 (BF16)** | Strong (`1×128` vs `2×64`) | 14,775.4 / 14,785.6 | **20,352.5 / 18,139.0 imgs/s** (6.29 ms) | **`1.38x`**（**超 `1×64` PT `3.05x`!**） | **68.9%** | **470 / 470 MB** |
+| **MobileNetV2 (BF16)** | Weak (`1×128` vs `2×128`) | 14,775.4 / 14,785.6 | **26,993.8 / 26,437.5 imgs/s** (9.48 ms) | **`1.83x`**（**超单卡 PT `2.11x`!**） | **91.3%** | **910 / 911 MB** |
+| **MobileNetV2 (BF16)** | Weak (`1×256` vs `2×256`) | 15,857.9 / 15,860.5 | **30,139.6 / 30,127.5 imgs/s** (16.99 ms) | **`1.90x`**（**超单卡 PT `2.29x`!**） | **95.0%** | **1,790 / 1,793 MB** |
+| **MobileNetV2 (FP16)** | Strong (`1×128` vs `2×64`) | 14,121.7 / 9,708.1 | **17,873.5** / 10,631.8 imgs/s (7.16 ms) | **`1.27x`**（**超 `1×64` PT `2.89x`!**） | 63.3% | **470 / 470 MB** |
+| **MobileNetV2 (FP16)** | Weak (`1×256` vs `2×256`) | 15,461.4 / 9,599.8 | **29,497.3** / 13,640.5 imgs/s (17.36 ms) | **`1.91x`**（**超单卡 PT `1.84x`!**） | **95.4%** | **1,790 / 1,793 MB** |
 
 #### (2) 2-GPU DDP 分片校验、20-Epoch 收敛与分布式 Checkpoint 续训验证
-- **Phase 1 5090 双分片与梯度同步校验（`--verify_shards`）**：`Overlap = 0, Union = 50000, DatasetSize = 50000 -> PASS`；双分片平均梯度与合并单批梯度 `max_abs_diff` 分别为 **`9.536743e-07`（ResNet-18, `fc.weight`）** 与 **`5.960464e-08`（MobileNetV2, `classifier.weight`）**，远低于 `1e-5` 阈值。
-- **Phase 1 2-GPU DDP 20-Epoch 收敛结果（`--nthread_per_process=2 --batch_size=64`, `global_bs=128`, `FP32`）**：
-  - **ResNet-18**：总耗时仅 **117.76 s**（较 Phase 0 `178 s` 缩短 **`33.8%`**），最终 **`test_acc = 90.99%`**（`train_loss=0.1234, test_loss=0.2750`），均值吞吐 **`8,712.9 imgs/s`**（末轮 `9,089.5 imgs/s`，显存仅 **`634 MB / GPU`**）。
-  - **MobileNetV2（加分项）**：总耗时 **206.65 s**，最终 **`test_acc = 91.45%`**（**超过同机 PyTorch FP32 `+0.75%`**，`train_loss=0.1592, test_loss=0.2609`），均值吞吐 **`4,918.0 imgs/s`**（显存 **`905 MB / GPU`**）。
-- **2-GPU 分布式 Checkpoint 保存与恢复验证**：双卡 ResNet-18 保存 `185 tensor shards` + 各卡独立 RNG 状态 `cifar10_extra_state_rank{0,1}.txt` 并恢复训练 Epoch 11–12，实测与不中断双卡训练逐 step 完全重合（`Phase 0 FP32` Ep11 `77.09%` / Ep12 `79.57%`）。另在初始 5090 全套运行中暴露的多线程 `GradScaler` 在 Rank 1 缺少 `DeviceGuard` 导致双卡 `FP16` 梯度未反缩放的问题，已在本地修复并纳入 `VisionOpsTest.GradScalerUnscaleAndOverflowStep` 回归测试（严格按实测规范，上表仅汇报修复前后完整收敛且验证通过的实验数据）。
+- **Phase 2 5090 双分片与梯度同步校验（`--verify_shards`）**：`Overlap = 0, Union = 50000, DatasetSize = 50000 -> PASS`；双分片平均梯度与合并单批梯度 `max_abs_diff` 为 **`9.536743e-07`（ResNet-18, `fc.weight`）**，远低于 `1e-5` 阈值。
+- **Phase 2 2-GPU DDP 20-Epoch 收敛结果（`--nthread_per_process=2 --batch_size=64`, `global_bs=128`）**：
+  - **ResNet-18 (`FP32` / `FP16 + GradScaler`)**：`FP32` 总耗时 **106.62 s**（**`90.68%`**, `9,647.8 imgs/s`, **`522 MB/GPU`**）；**`FP16 + GradScaler` 总耗时仅 `55.05 s`**（均值 **`18,838.8 imgs/s`**，最终 **`90.97%`**，`train_loss=0.1175, test_loss=0.2732`, 显存仅 **`368 MB / GPU`**）！
+  - **MobileNetV2 (`FP32` / `FP16 + GradScaler`，加分项)**：`FP32` 总耗时 **166.51 s**（**`91.96%`**, `6,103.9 imgs/s`, **`905 MB/GPU`**）；**`FP16 + GradScaler` 总耗时 `94.55 s`**（均值 **`10,988.1 imgs/s`**，最终 **`91.36%`**，超同机 PyTorch FP16 `89.94%` **`+1.42%`** 且显存仅 **`470 MB / GPU`**）！
+- **2-GPU 分布式 `FP16 + GradScaler` Checkpoint 续训全链路实证**：双卡 `ResNet-18 FP16` 保存 `185 tensor shards` + `grad_scaler.ckpt` + 双卡 RNG 状态 `cifar10_extra_state_rank{0,1}.txt` 并恢复训练 Epoch 11–12，实测恢复后 Epoch 11（`train_loss=0.4723, test_loss=0.5842, test_acc=80.13%`）与 Epoch 12（`train_loss=0.4179, test_loss=0.4540, test_acc=84.34%`）与连续双卡 20-epoch 训练 **逐位完全重合**，彻底验证跨卡 `DeviceGuard`、`GradScaler AllReduce(kMax)` 与 DDP `SyncDdpBatchNormBuffers` 修复闭环有效。
 
 ```bash
 # ResNet-18 双卡 NCCL DDP 训练（global_bs = 64 * 2 = 128）与断点保存
@@ -483,8 +492,8 @@
 
 | 验证维度 | 覆盖对象 | 设备与精度 | Batch Size / 分辨率覆盖 | 验证结论 |
 | :--- | :--- | :--- | :--- | :--- |
-| **基础视觉算子对齐矩阵** | `Conv2d`(3x3 s=1/s=2, Winograd, 1x1, groups=2, depthwise, depthwise mult=2, dilated d=2)、`BatchNorm2d`(train/eval/affine=false)、**`Fused BN + ReLU/ReLU6` (FP32/BF16/FP16)**、`ReLU`、`ReLU6`、`MaxPool2d`、`AdaptiveAvgPool2d`(1x1/2x2)、`Flatten`、`Add` | CPU FP32 / CUDA FP32, BF16, FP16 | `bs ∈ {1, 8, 128}`；`res ∈ {32, 64}` | 全部与 PyTorch（禁 TF32）前反向对齐，FP32 相对 $L_2 \le 3.65 \times 10^{-6}$；AMP 融合 `BN+Act` 前向 `max_abs = 0.0` |
-| **整网数值对齐矩阵** | `ResNet-18`、`MobileNetV2`（`.safetensors` + `.ckpt` + `.bin`、`train=True` / `eval`、**`64×64` ImageNet 主干**、**`BF16` & `FP16+GradScaler`**、10-step、续训） | CPU FP32 / CUDA FP32, BF16, FP16 | `bs ∈ {1, 8, 16, 64, 128}`；`res ∈ {32, 64}` | **5060 与 5090 双平台全部 164 项断言 100% 通过**：FP32 `train` 全局梯度 `rel_l2 <= 4.77e-7`；`FP16+GradScaler` `rel_l2 <= 6.43e-4` |
-| **单卡全精度性能、224×224 与 8 级消融** | `ResNet-18`、`MobileNetV2`（8 级 Waterfall 消融、`32×32` 全精度 × 全 BS、`224×224` ImageNet 主干、纯训练 Steady-State Profiling） | **RTX 5090 & RTX 5060 *(Phase 1)*** / CPU OpenMP | `bs ∈ {16, 32, 64, 128, 256}`；`res ∈ {32, 224}` | **5090 单卡 `RN18 FP16` 达 `10,803.2 imgs/s`（较 naive `55.0x`，`bs=32/64` 反超 PyTorch `1.36x~1.82x`）；`MV2` 全系显存低 `25.4%~34.3%`** |
-| **端到端三精度训练与 PyTorch 20-Epoch 对照** | `ResNet-18` (20-ep FP32/BF16/FP16+GradScaler)、`MobileNetV2` (20-ep FP32/BF16/FP16+GradScaler + 续训)、PyTorch FP32/FP16 同超参基准 | **RTX 5090 & RTX 5060** / CUDA FP32, BF16, FP16 | `res = 32`, `bs = 128` | **5090 `MV2 BF16` `91.42%` / `FP16` `91.41%`（`903 MB`）全面超越 PyTorch `FP16` (`89.94%`, `1245.1 MB`)**；`RN18 BF16/FP16` 总耗时比 PyTorch `FP32` 更快；5060 `MV2 BF16` 达 `91.77%` |
-| **双卡 2×RTX 5090 DDP 与一键复现脚本** | `ResNet-18`、`MobileNetV2`（`dp=2` Phase 1 全套实测 + `run_5090_full_suite.sh` 一键全套复测与汇总） | **2 × RTX 5090** | 每卡 `bs ∈ {64, 128, 256}`（全局 `128, 256, 512`） | **双卡 `RN18 FP32/BF16` 达 `12,535 / 20,654 imgs/s`（`1.95x~2.00x`）；`MV2` 达 `10,253 / 14,175 imgs/s`（`1.95x`）；20-ep `90.99%` (118s) / `91.45%`** |
+| **基础视觉算子对齐矩阵** | `Conv2d`(3x3 s=1/s=2, Winograd 16->32 & 64->64, Winograd AMP, 1x1, groups=2, depthwise, depthwise mult=2, dilated d=2)、`BatchNorm2d`(train/eval/affine=false)、**`Fused BN + ReLU/ReLU6` (FP32/BF16/FP16)**、`ReLU`、`ReLU6`、`MaxPool2d`、`AdaptiveAvgPool2d`(1x1/2x2)、`Flatten`、`Add` | CPU FP32 / CUDA FP32, BF16, FP16 | `bs ∈ {1, 8, 128}`；`res ∈ {32, 64}` | 全部与 PyTorch（禁 TF32）前反向对齐，FP32 相对 $L_2 \le 3.65 \times 10^{-6}$；AMP `Winograd` `dX+dW` (`128×32×32`) `FP16 <= 5.99e-4`、`BF16 <= 4.77e-3`；融合 `BN+Act` 前向 `max_abs = 0.0` |
+| **整网数值对齐矩阵** | `ResNet-18`、`MobileNetV2`（`.safetensors` + `.ckpt` + `.bin`、`train=True` / `eval`、**`64×64` ImageNet 主干**、**`BF16` & `FP16+GradScaler`**、10-step、续训） | CPU FP32 / CUDA FP32, BF16, FP16 | `bs ∈ {1, 8, 16, 64, 128}`；`res ∈ {32, 64}` | **Phase 2 全部 177 项断言 100% 通过**：FP32 `train` 全局梯度 `rel_l2 <= 4.77e-7`；`RN18 FP16+GradScaler` `rel_l2 = 1.41e-4` |
+| **单卡全精度性能、224×224 与 8 级消融** | `ResNet-18`、`MobileNetV2`（8 级 Waterfall 消融、`32×32` 全精度 × 全 BS、`224×224` ImageNet 主干、纯训练 Steady-State Profiling） | **RTX 5090 *(Ph2)* & RTX 5060 *(Ph2)*** / CPU OpenMP | `bs ∈ {16, 32, 64, 128, 256}`；`res ∈ {32, 224}` | **5090 `RN18 FP16` 达 `21,730.3 imgs/s`（`1.38x~2.17x PT`, 较 naive `101.5x`）；`MV2 BF16` 全 BS 反超 PT (`1.16x~2.40x`) 且显存 `-26%~-34%`；5060 `RN18 FP16` 达 `3,481.7 imgs/s` (`134.0x`)** |
+| **端到端三精度训练与 PyTorch 20-Epoch 对照** | `ResNet-18` (20-ep FP32/BF16/FP16+GradScaler)、`MobileNetV2` (20-ep FP32/BF16/FP16+GradScaler + 续训)、PyTorch FP32/FP16 同超参基准 | **RTX 5090 *(Ph2)* & RTX 5060** / CUDA FP32, BF16, FP16 | `res = 32`, `bs = 128` | **5090 4 条单卡 AMP 20-ep 耗时全面反超 PT FP16（`RN18 FP16` `61.27s` vs `95.45s`）；`MV2 FP32/BF16/FP16` 均超 PT FP16 (`89.94%`)；5060 `MV2 BF16` 达 `91.77%`** |
+| **双卡 2×RTX 5090 DDP 与一键复现脚本** | `ResNet-18`、`MobileNetV2`（`dp=2` Phase 2 全套实测 + `FP16 + GradScaler` 续训 + `run_5090_full_suite.sh`） | **2 × RTX 5090 *(Ph2)*** | 每卡 `bs ∈ {64, 128, 256}`（全局 `128, 256, 512`） | **双卡 `RN18 FP16` 达 `39,455.5 imgs/s`（`20-ep` 仅 `55.05 s`, `90.97%`, `368 MB`）；`MV2 BF16` 达 `30,139.6 imgs/s`；双卡 `MV2 FP32/FP16` 达 `91.96%` / `91.36%`** |
