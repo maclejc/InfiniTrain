@@ -38,6 +38,47 @@ struct Double2Sum {
   }
 };
 
+struct WelfordData {
+  double mean;
+  double m2;
+  int64_t count;
+};
+
+__device__ __forceinline__ WelfordData WelfordCombine(const WelfordData &a,
+                                                      const WelfordData &b) {
+  if (b.count == 0) {
+    return a;
+  }
+  if (a.count == 0) {
+    return b;
+  }
+  const int64_t count = a.count + b.count;
+  const double delta = b.mean - a.mean;
+  const double inv_count = 1.0 / static_cast<double>(count);
+  const double mean =
+      a.mean + delta * (static_cast<double>(b.count) * inv_count);
+  const double m2 = a.m2 + b.m2 +
+                    delta * delta *
+                        (static_cast<double>(a.count) *
+                         static_cast<double>(b.count) * inv_count);
+  return {mean, m2, count};
+}
+
+__device__ __forceinline__ void WelfordUpdate(WelfordData &state, float x) {
+  ++state.count;
+  const double xd = static_cast<double>(x);
+  const double delta = xd - state.mean;
+  state.mean += delta / static_cast<double>(state.count);
+  state.m2 += delta * (xd - state.mean);
+}
+
+struct WelfordReduceOp {
+  __device__ __forceinline__ WelfordData
+  operator()(const WelfordData &a, const WelfordData &b) const {
+    return WelfordCombine(a, b);
+  }
+};
+
 inline bool IsAligned16(const void *ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 0xFu) == 0;
 }
@@ -125,7 +166,7 @@ __device__ __forceinline__ float ApplyBnActFloat(float z_f) {
   } else {
     const float z_q = common::cuda::Cast<float>(common::cuda::Cast<T>(z_f));
     if constexpr (ACT == 1) {
-      return z_q > 0.0f ? z_f : 0.0f;
+      return !(z_q <= 0.0f) ? z_f : 0.0f;
     } else {
       return z_q <= 0.0f ? 0.0f : (z_q >= 6.0f ? 6.0f : z_f);
     }
@@ -134,22 +175,23 @@ __device__ __forceinline__ float ApplyBnActFloat(float z_f) {
 
 template <typename T, int ACT>
 __device__ __forceinline__ float MaskBnActGrad(float x_f, float dy_f,
-                                               float scale, float shift) {
+                                               float mean_c, float scale,
+                                               float beta) {
   if constexpr (ACT == 0) {
     return dy_f;
   } else {
-    const float z_q =
-        common::cuda::Cast<float>(common::cuda::Cast<T>(x_f * scale + shift));
+    const float z_q = common::cuda::Cast<float>(
+        common::cuda::Cast<T>((x_f - mean_c) * scale + beta));
     if constexpr (ACT == 1) {
-      return z_q > 0.0f ? dy_f : 0.0f;
+      return !(z_q <= 0.0f) ? dy_f : 0.0f;
     } else {
-      return (z_q > 0.0f && z_q < 6.0f) ? dy_f : 0.0f;
+      return (z_q <= 0.0f || z_q >= 6.0f) ? 0.0f : dy_f;
     }
   }
 }
 
-Double2 *GetBnPartialWorkspace(size_t num_pairs, Device device) {
-  if (num_pairs == 0) {
+void *GetBnPartialWorkspace(size_t bytes, Device device) {
+  if (bytes == 0) {
     return nullptr;
   }
   thread_local auto *ws_table = new std::array<std::shared_ptr<Tensor>, 16>();
@@ -157,7 +199,6 @@ Double2 *GetBnPartialWorkspace(size_t num_pairs, Device device) {
       static_cast<size_t>(std::max(0, static_cast<int>(device.index())));
   CHECK_LT(dev_idx, ws_table->size());
   auto &buf = (*ws_table)[dev_idx];
-  const size_t bytes = num_pairs * sizeof(Double2);
   if (!buf || buf->GetDevice() != device ||
       static_cast<size_t>(buf->SizeInBytes()) < bytes) {
     const int64_t alloc_bytes =
@@ -165,7 +206,7 @@ Double2 *GetBnPartialWorkspace(size_t num_pairs, Device device) {
     buf = std::make_shared<Tensor>(std::vector<int64_t>{alloc_bytes},
                                    DataType::kUINT8, device);
   }
-  return static_cast<Double2 *>(buf->DataPtr());
+  return buf->DataPtr();
 }
 
 int ChooseSplitFactor(int64_t C, int64_t N, int64_t HW) {
@@ -188,9 +229,9 @@ __global__ void IncrementInt64Kernel(int64_t *ptr) {
 
 template <int BLOCK_SIZE, typename T>
 __global__ void BatchNorm2dTrainStatsPartialKernel(
-    const T *__restrict__ input, Double2 *__restrict__ partials, int64_t N,
+    const T *__restrict__ input, WelfordData *__restrict__ partials, int64_t N,
     int64_t C, int64_t HW, int splits, bool use_vec_row, int hw_vec_shift) {
-  using BlockReduce = cub::BlockReduce<Double2, BLOCK_SIZE>;
+  using BlockReduce = cub::BlockReduce<WelfordData, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
 
   const int64_t c = blockIdx.x;
@@ -199,8 +240,7 @@ __global__ void BatchNorm2dTrainStatsPartialKernel(
     return;
   }
 
-  float sum_f = 0.0f;
-  float sum_sq_f = 0.0f;
+  WelfordData state{0.0, 0.0, 0};
   if (N >= splits) {
     const int64_t n_per = (N + splits - 1) / splits;
     const int64_t n0 = static_cast<int64_t>(g) * n_per;
@@ -210,6 +250,7 @@ __global__ void BatchNorm2dTrainStatsPartialKernel(
                   std::is_same_v<T, __nv_bfloat16>) {
       if (use_vec_row) {
         constexpr int kVec = BnVec128Traits<T>::kElems;
+        constexpr float kInvVec = 1.0f / static_cast<float>(kVec);
         const int64_t hw_vec = HW / kVec;
         const int64_t total_vecs = n_cnt * hw_vec;
         const uint32_t hw_vec_u = static_cast<uint32_t>(hw_vec);
@@ -231,18 +272,24 @@ __global__ void BatchNorm2dTrainStatsPartialKernel(
           const T *__restrict__ row = input + ((n0 + n_off) * C + c) * HW;
           float vals[kVec];
           BnVec128Traits<T>::Load(row, v, vals);
+          float pkt_sum = 0.0f;
 #pragma unroll
           for (int k = 0; k < kVec; ++k) {
-            const float x = vals[k];
-            sum_f += x;
-            sum_sq_f += x * x;
+            pkt_sum += vals[k];
           }
+          const float pkt_mean = pkt_sum * kInvVec;
+          float pkt_m2 = 0.0f;
+#pragma unroll
+          for (int k = 0; k < kVec; ++k) {
+            const float d = vals[k] - pkt_mean;
+            pkt_m2 = fmaf(d, d, pkt_m2);
+          }
+          state = WelfordCombine(
+              state, WelfordData{static_cast<double>(pkt_mean),
+                                 static_cast<double>(pkt_m2), kVec});
         }
-        const Double2 reduced =
-            BlockReduce(temp_storage)
-                .Reduce(Double2{static_cast<double>(sum_f),
-                                static_cast<double>(sum_sq_f)},
-                        Double2Sum{});
+        const WelfordData reduced =
+            BlockReduce(temp_storage).Reduce(state, WelfordReduceOp{});
         if (threadIdx.x == 0) {
           partials[c * splits + g] = reduced;
         }
@@ -262,8 +309,7 @@ __global__ void BatchNorm2dTrainStatsPartialKernel(
               : (idx % HW);
       const float x =
           common::cuda::Cast<float>(input[((n0 + n_off) * C + c) * HW + hw]);
-      sum_f += x;
-      sum_sq_f += x * x;
+      WelfordUpdate(state, x);
     }
   } else {
     const int64_t M = N * HW;
@@ -274,22 +320,19 @@ __global__ void BatchNorm2dTrainStatsPartialKernel(
       const int64_t n = idx / HW;
       const int64_t hw = idx % HW;
       const float x = common::cuda::Cast<float>(input[(n * C + c) * HW + hw]);
-      sum_f += x;
-      sum_sq_f += x * x;
+      WelfordUpdate(state, x);
     }
   }
 
-  const Double2 reduced = BlockReduce(temp_storage)
-                              .Reduce(Double2{static_cast<double>(sum_f),
-                                              static_cast<double>(sum_sq_f)},
-                                      Double2Sum{});
+  const WelfordData reduced =
+      BlockReduce(temp_storage).Reduce(state, WelfordReduceOp{});
   if (threadIdx.x == 0) {
     partials[c * splits + g] = reduced;
   }
 }
 
 __global__ void BatchNorm2dTrainStatsFinalizeKernel(
-    const Double2 *__restrict__ partials, float *__restrict__ running_mean,
+    const WelfordData *__restrict__ partials, float *__restrict__ running_mean,
     float *__restrict__ running_var, float *__restrict__ save_mean,
     float *__restrict__ save_invstd, int64_t C, int64_t M, int splits,
     float eps, float momentum) {
@@ -298,15 +341,18 @@ __global__ void BatchNorm2dTrainStatsFinalizeKernel(
     return;
   }
   const int lane = threadIdx.x;
-  double sum = (lane < splits) ? partials[c * splits + lane].a : 0.0;
-  double sum_sq = (lane < splits) ? partials[c * splits + lane].b : 0.0;
+  WelfordData state =
+      (lane < splits) ? partials[c * splits + lane] : WelfordData{0.0, 0.0, 0};
   for (int offset = 16; offset > 0; offset >>= 1) {
-    sum += __shfl_down_sync(0xffffffffu, sum, offset);
-    sum_sq += __shfl_down_sync(0xffffffffu, sum_sq, offset);
+    WelfordData other;
+    other.mean = __shfl_down_sync(0xffffffffu, state.mean, offset);
+    other.m2 = __shfl_down_sync(0xffffffffu, state.m2, offset);
+    other.count = __shfl_down_sync(0xffffffffu, state.count, offset);
+    state = WelfordCombine(state, other);
   }
   if (lane == 0) {
-    const double mean_val = sum / static_cast<double>(M);
-    const double total_sq_diff = fmax(0.0, sum_sq - sum * mean_val);
+    const double mean_val = state.mean;
+    const double total_sq_diff = (state.m2 < 0.0) ? 0.0 : state.m2;
     const double var_val = total_sq_diff / static_cast<double>(M);
     const double invstd = rsqrt(var_val + static_cast<double>(eps));
     save_mean[c] = static_cast<float>(mean_val);
@@ -331,7 +377,7 @@ __global__ void BatchNorm2dTrainStatsKernel(
     float *__restrict__ running_var, float *__restrict__ save_mean,
     float *__restrict__ save_invstd, int64_t N, int64_t C, int64_t HW,
     float eps, float momentum, bool use_vec_row, int hw_vec_shift) {
-  using BlockReduce = cub::BlockReduce<Double2, BLOCK_SIZE>;
+  using BlockReduce = cub::BlockReduce<WelfordData, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
 
   const int64_t c = blockIdx.x;
@@ -340,14 +386,14 @@ __global__ void BatchNorm2dTrainStatsKernel(
   }
   const int64_t M = N * HW;
 
-  float sum_f = 0.0f;
-  float sum_sq_f = 0.0f;
+  WelfordData state{0.0, 0.0, 0};
   bool done_vec = false;
   if constexpr (std::is_same_v<T, float> || std::is_same_v<T, __half> ||
                 std::is_same_v<T, __nv_bfloat16>) {
     if (use_vec_row) {
       done_vec = true;
       constexpr int kVec = BnVec128Traits<T>::kElems;
+      constexpr float kInvVec = 1.0f / static_cast<float>(kVec);
       const int64_t hw_vec = HW / kVec;
       const int64_t total_vecs = N * hw_vec;
       const uint32_t hw_vec_u = static_cast<uint32_t>(hw_vec);
@@ -369,12 +415,21 @@ __global__ void BatchNorm2dTrainStatsKernel(
         const T *__restrict__ row = input + (n * C + c) * HW;
         float vals[kVec];
         BnVec128Traits<T>::Load(row, v, vals);
+        float pkt_sum = 0.0f;
 #pragma unroll
         for (int k = 0; k < kVec; ++k) {
-          const float x = vals[k];
-          sum_f += x;
-          sum_sq_f += x * x;
+          pkt_sum += vals[k];
         }
+        const float pkt_mean = pkt_sum * kInvVec;
+        float pkt_m2 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kVec; ++k) {
+          const float d = vals[k] - pkt_mean;
+          pkt_m2 = fmaf(d, d, pkt_m2);
+        }
+        state = WelfordCombine(state,
+                               WelfordData{static_cast<double>(pkt_mean),
+                                           static_cast<double>(pkt_m2), kVec});
       }
     }
   }
@@ -387,27 +442,23 @@ __global__ void BatchNorm2dTrainStatsKernel(
         const uint32_t hw = idx % HW_u;
         const float x = common::cuda::Cast<float>(
             input[(static_cast<int64_t>(n) * C + c) * HW + hw]);
-        sum_f += x;
-        sum_sq_f += x * x;
+        WelfordUpdate(state, x);
       }
     } else {
       for (int64_t idx = threadIdx.x; idx < M; idx += BLOCK_SIZE) {
         const int64_t n = idx / HW;
         const int64_t hw = idx % HW;
         const float x = common::cuda::Cast<float>(input[(n * C + c) * HW + hw]);
-        sum_f += x;
-        sum_sq_f += x * x;
+        WelfordUpdate(state, x);
       }
     }
   }
 
-  const Double2 reduced = BlockReduce(temp_storage)
-                              .Reduce(Double2{static_cast<double>(sum_f),
-                                              static_cast<double>(sum_sq_f)},
-                                      Double2Sum{});
+  const WelfordData reduced =
+      BlockReduce(temp_storage).Reduce(state, WelfordReduceOp{});
   if (threadIdx.x == 0) {
-    const double mean_val = reduced.a / static_cast<double>(M);
-    const double total_sq_diff = fmax(0.0, reduced.b - reduced.a * mean_val);
+    const double mean_val = reduced.mean;
+    const double total_sq_diff = (reduced.m2 < 0.0) ? 0.0 : reduced.m2;
     const double var_val = total_sq_diff / static_cast<double>(M);
     const double invstd = rsqrt(var_val + static_cast<double>(eps));
     save_mean[c] = static_cast<float>(mean_val);
@@ -463,13 +514,12 @@ __global__ void BatchNorm2dForwardApplyVec128Kernel(
   const float mean_c = save_mean[c];
   const float invstd_c = save_invstd[c];
   const float scale = gamma * invstd_c;
-  const float shift = beta - mean_c * scale;
 
   float vals[kVec];
   BnVec128Traits<T>::Load(input, idx, vals);
 #pragma unroll
   for (int k = 0; k < kVec; ++k) {
-    vals[k] = ApplyBnActFloat<T, ACT>(vals[k] * scale + shift);
+    vals[k] = ApplyBnActFloat<T, ACT>((vals[k] - mean_c) * scale + beta);
   }
   BnVec128Traits<T>::Store(output, idx, vals);
 }
@@ -498,9 +548,8 @@ __global__ void BatchNorm2dForwardApplyKernel(
   const float gamma = weight ? weight[c] : 1.0f;
   const float beta = bias ? bias[c] : 0.0f;
   const float scale = gamma * save_invstd[c];
-  const float shift = beta - save_mean[c] * scale;
-  output[idx] =
-      common::cuda::Cast<T>(ApplyBnActFloat<T, ACT>(x * scale + shift));
+  output[idx] = common::cuda::Cast<T>(
+      ApplyBnActFloat<T, ACT>((x - save_mean[c]) * scale + beta));
 }
 
 template <int BLOCK_SIZE, typename T, int ACT>
@@ -523,7 +572,6 @@ __global__ void BatchNorm2dParamGradPartialKernel(
   const float gamma_f = weight ? weight[c] : 1.0f;
   const float beta_f = bias ? bias[c] : 0.0f;
   const float scale_f = gamma_f * invstd_c;
-  const float shift_f = beta_f - mean_c * scale_f;
 
   float d_gamma_f = 0.0f;
   float d_beta_f = 0.0f;
@@ -562,7 +610,7 @@ __global__ void BatchNorm2dParamGradPartialKernel(
 #pragma unroll
           for (int k = 0; k < kVec; ++k) {
             const float dy_eff =
-                MaskBnActGrad<T, ACT>(xs[k], dys[k], scale_f, shift_f);
+                MaskBnActGrad<T, ACT>(xs[k], dys[k], mean_c, scale_f, beta_f);
             d_beta_f += dy_eff;
             d_gamma_f += dy_eff * (xs[k] - mean_c) * invstd_c;
           }
@@ -592,7 +640,8 @@ __global__ void BatchNorm2dParamGradPartialKernel(
       const int64_t offset = ((n0 + n_off) * C + c) * HW + hw;
       const float dy_raw = common::cuda::Cast<float>(grad_output[offset]);
       const float x_f = common::cuda::Cast<float>(input[offset]);
-      const float dy = MaskBnActGrad<T, ACT>(x_f, dy_raw, scale_f, shift_f);
+      const float dy =
+          MaskBnActGrad<T, ACT>(x_f, dy_raw, mean_c, scale_f, beta_f);
       d_beta_f += dy;
       d_gamma_f += dy * (x_f - mean_c) * invstd_c;
     }
@@ -607,7 +656,8 @@ __global__ void BatchNorm2dParamGradPartialKernel(
       const int64_t offset = (n * C + c) * HW + hw;
       const float dy_raw = common::cuda::Cast<float>(grad_output[offset]);
       const float x_f = common::cuda::Cast<float>(input[offset]);
-      const float dy = MaskBnActGrad<T, ACT>(x_f, dy_raw, scale_f, shift_f);
+      const float dy =
+          MaskBnActGrad<T, ACT>(x_f, dy_raw, mean_c, scale_f, beta_f);
       d_beta_f += dy;
       d_gamma_f += dy * (x_f - mean_c) * invstd_c;
     }
@@ -661,7 +711,6 @@ __global__ void BatchNorm2dParamGradKernel(
   const float gamma_f = weight ? weight[c] : 1.0f;
   const float beta_f = bias ? bias[c] : 0.0f;
   const float scale_f = gamma_f * invstd_c;
-  const float shift_f = beta_f - mean_c * scale_f;
 
   float d_gamma_f = 0.0f;
   float d_beta_f = 0.0f;
@@ -697,7 +746,7 @@ __global__ void BatchNorm2dParamGradKernel(
 #pragma unroll
         for (int k = 0; k < kVec; ++k) {
           const float dy_eff =
-              MaskBnActGrad<T, ACT>(xs[k], dys[k], scale_f, shift_f);
+              MaskBnActGrad<T, ACT>(xs[k], dys[k], mean_c, scale_f, beta_f);
           d_beta_f += dy_eff;
           d_gamma_f += dy_eff * (xs[k] - mean_c) * invstd_c;
         }
@@ -714,7 +763,8 @@ __global__ void BatchNorm2dParamGradKernel(
         const int64_t offset = (static_cast<int64_t>(n) * C + c) * HW + hw;
         const float dy_raw = common::cuda::Cast<float>(grad_output[offset]);
         const float x_f = common::cuda::Cast<float>(input[offset]);
-        const float dy = MaskBnActGrad<T, ACT>(x_f, dy_raw, scale_f, shift_f);
+        const float dy =
+            MaskBnActGrad<T, ACT>(x_f, dy_raw, mean_c, scale_f, beta_f);
         d_beta_f += dy;
         d_gamma_f += dy * (x_f - mean_c) * invstd_c;
       }
@@ -725,7 +775,8 @@ __global__ void BatchNorm2dParamGradKernel(
         const int64_t offset = (n * C + c) * HW + hw;
         const float dy_raw = common::cuda::Cast<float>(grad_output[offset]);
         const float x_f = common::cuda::Cast<float>(input[offset]);
-        const float dy = MaskBnActGrad<T, ACT>(x_f, dy_raw, scale_f, shift_f);
+        const float dy =
+            MaskBnActGrad<T, ACT>(x_f, dy_raw, mean_c, scale_f, beta_f);
         d_beta_f += dy;
         d_gamma_f += dy * (x_f - mean_c) * invstd_c;
       }
@@ -770,7 +821,6 @@ __global__ void BatchNorm2dInputGradVec128Kernel(
   const float beta_f = bias ? bias[c] : 0.0f;
   const float mean_f = save_mean[c];
   const float act_scale = gamma_c * invstd_c;
-  const float act_shift = beta_f - mean_f * act_scale;
 
   float dys[kVec];
   float xs[kVec];
@@ -788,7 +838,7 @@ __global__ void BatchNorm2dInputGradVec128Kernel(
 #pragma unroll
     for (int k = 0; k < kVec; ++k) {
       const float dy_eff =
-          MaskBnActGrad<T, ACT>(xs[k], dys[k], act_scale, act_shift);
+          MaskBnActGrad<T, ACT>(xs[k], dys[k], mean_f, act_scale, beta_f);
       const float x_hat = (xs[k] - mean_f) * invstd_c;
       dxs[k] = scale * (m_f * dy_eff - d_beta - x_hat * d_gamma);
     }
@@ -796,7 +846,7 @@ __global__ void BatchNorm2dInputGradVec128Kernel(
 #pragma unroll
     for (int k = 0; k < kVec; ++k) {
       const float dy_eff =
-          MaskBnActGrad<T, ACT>(xs[k], dys[k], act_scale, act_shift);
+          MaskBnActGrad<T, ACT>(xs[k], dys[k], mean_f, act_scale, beta_f);
       dxs[k] = dy_eff * act_scale;
     }
   }
@@ -830,12 +880,12 @@ __global__ void BatchNorm2dInputGradKernel(
   const float beta_f = bias ? bias[c] : 0.0f;
   const float mean_f = save_mean[c];
   const float act_scale = gamma_c * invstd_c;
-  const float act_shift = beta_f - mean_f * act_scale;
 
   const float dy_raw = common::cuda::Cast<float>(grad_output[idx]);
   const float x_f =
       (training || ACT != 0) ? common::cuda::Cast<float>(input[idx]) : 0.0f;
-  const float dy = MaskBnActGrad<T, ACT>(x_f, dy_raw, act_scale, act_shift);
+  const float dy =
+      MaskBnActGrad<T, ACT>(x_f, dy_raw, mean_f, act_scale, beta_f);
 
   if (training) {
     const float x_hat = (x_f - mean_f) * invstd_c;
@@ -902,23 +952,34 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
   const int64_t C = dims[1];
   const int64_t H = dims[2];
   const int64_t W = dims[3];
+  CHECK_GE(N, 0);
+  CHECK_GE(C, 0);
+  CHECK_GE(H, 0);
+  CHECK_GE(W, 0);
   const int64_t HW = H * W;
   const int64_t M = N * HW;
   const int64_t total_numel = N * C * HW;
 
   const auto device = input->GetDevice();
   core::DeviceGuard guard(device);
-  const auto weight = EnsureFloat32Param(weight_arg);
-  const auto bias = EnsureFloat32Param(bias_arg);
-  const auto rm_fp32 = EnsureFloat32Param(running_mean);
-  const auto rv_fp32 = EnsureFloat32Param(running_var);
-
   const auto dtype = input->Dtype();
   auto output = std::make_shared<Tensor>(dims, dtype, device);
   auto save_mean = std::make_shared<Tensor>(std::vector<int64_t>{C},
                                             DataType::kFLOAT32, device);
   auto save_invstd = std::make_shared<Tensor>(std::vector<int64_t>{C},
                                               DataType::kFLOAT32, device);
+  if (total_numel == 0) {
+    if (C > 0) {
+      save_mean->Fill(0.0f);
+      save_invstd->Fill(0.0f);
+    }
+    return {output, save_mean, save_invstd};
+  }
+
+  const auto weight = EnsureFloat32Param(weight_arg);
+  const auto bias = EnsureFloat32Param(bias_arg);
+  const auto rm_fp32 = EnsureFloat32Param(running_mean);
+  const auto rv_fp32 = EnsureFloat32Param(running_var);
 
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -932,9 +993,11 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
   }
 
   const int splits = training ? ChooseSplitFactor(C, N, HW) : 1;
-  Double2 *partials = splits > 1 ? GetBnPartialWorkspace(
-                                       static_cast<size_t>(C * splits), device)
-                                 : nullptr;
+  WelfordData *partials =
+      splits > 1
+          ? static_cast<WelfordData *>(GetBnPartialWorkspace(
+                static_cast<size_t>(C * splits) * sizeof(WelfordData), device))
+          : nullptr;
 
   const float *w_ptr =
       weight ? static_cast<const float *>(weight->DataPtr()) : nullptr;
@@ -1053,21 +1116,33 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
   const int64_t C = dims[1];
   const int64_t H = dims[2];
   const int64_t W = dims[3];
+  CHECK_GE(N, 0);
+  CHECK_GE(C, 0);
+  CHECK_GE(H, 0);
+  CHECK_GE(W, 0);
   const int64_t HW = H * W;
   const int64_t M = N * HW;
   const int64_t total_numel = N * C * HW;
 
   const auto device = input->GetDevice();
   core::DeviceGuard guard(device);
-  const auto weight = EnsureFloat32Param(weight_arg);
-  const auto bias = EnsureFloat32Param(bias_arg);
-
   const auto dtype = grad_output->Dtype();
   auto grad_input = std::make_shared<Tensor>(dims, dtype, device);
   auto grad_weight = std::make_shared<Tensor>(std::vector<int64_t>{C},
                                               DataType::kFLOAT32, device);
   auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{C},
                                             DataType::kFLOAT32, device);
+  if (total_numel == 0) {
+    if (C > 0) {
+      grad_weight->Fill(0.0f);
+      grad_bias->Fill(0.0f);
+    }
+    return {grad_input, affine ? grad_weight : nullptr,
+            affine ? grad_bias : nullptr};
+  }
+
+  const auto weight = EnsureFloat32Param(weight_arg);
+  const auto bias = EnsureFloat32Param(bias_arg);
 
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -1076,9 +1151,11 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
           ->cuda_stream();
 
   const int splits = ChooseSplitFactor(C, N, HW);
-  Double2 *partials = splits > 1 ? GetBnPartialWorkspace(
-                                       static_cast<size_t>(C * splits), device)
-                                 : nullptr;
+  Double2 *partials =
+      splits > 1
+          ? static_cast<Double2 *>(GetBnPartialWorkspace(
+                static_cast<size_t>(C * splits) * sizeof(Double2), device))
+          : nullptr;
 
   const float *w_ptr =
       weight ? static_cast<const float *>(weight->DataPtr()) : nullptr;

@@ -338,6 +338,10 @@ ShardedStateDict DistributedDataParallel::BuildShardedStateDict(
 
 std::vector<std::shared_ptr<Tensor>> DistributedDataParallel::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  if (ddp_config_.broadcast_buffers && is_training() &&
+      is_last_microbatch_->load(std::memory_order_relaxed)) {
+    SyncBuffers(/*average_floating_buffers=*/false);
+  }
   deferred_sync_pending_ = !deferred_sync_params_.empty();
   auto outputs = (*modules_[kModuleName])(input_tensors);
   for (auto &reducer : reducers_) {
@@ -412,6 +416,43 @@ void DistributedDataParallel::FinishGradSync() {
   }
   for (auto &group : bucket_groups_) {
     group->FinishGradSync();
+  }
+}
+
+void DistributedDataParallel::SyncBuffers(bool average_floating_buffers) {
+  if (dense_dp_pg_ == nullptr) {
+    return;
+  }
+  auto named_buffers = modules_.at(kModuleName)->NamedBuffers();
+  if (named_buffers.empty()) {
+    return;
+  }
+  if (!average_floating_buffers) {
+    std::vector<std::shared_ptr<Tensor>> buffers_to_broadcast;
+    buffers_to_broadcast.reserve(named_buffers.size());
+    for (const auto &[_, buf] : named_buffers) {
+      if (buf && buf->NumElements() > 0) {
+        buffers_to_broadcast.push_back(buf);
+      }
+    }
+    if (!buffers_to_broadcast.empty()) {
+      dense_dp_pg_->Broadcast(buffers_to_broadcast, /*root_rank_in_group=*/0);
+    }
+    return;
+  }
+  for (const auto &[_, buf] : named_buffers) {
+    if (!buf || buf->NumElements() == 0) {
+      continue;
+    }
+    const DataType dt = buf->Dtype();
+    if (dt == DataType::kFLOAT32 || dt == DataType::kFLOAT64 ||
+        dt == DataType::kFLOAT16 || dt == DataType::kBFLOAT16) {
+      comm::AllReduce(buf, comm::ReduceOpType::kAvg, dense_dp_pg_);
+    } else if (dt == DataType::kINT64 || dt == DataType::kINT32 ||
+               dt == DataType::kUINT64 || dt == DataType::kUINT32 ||
+               dt == DataType::kINT8 || dt == DataType::kUINT8) {
+      comm::AllReduce(buf, comm::ReduceOpType::kMax, dense_dp_pg_);
+    }
   }
 }
 

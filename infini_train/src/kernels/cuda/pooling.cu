@@ -1,4 +1,5 @@
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -66,7 +67,7 @@ __global__ void MaxPool2dForwardKernel(const T *__restrict__ input,
   for (int64_t ih = h0; ih < h1; ++ih) {
     for (int64_t iw = w0; iw < w1; ++iw) {
       const float v = common::cuda::Cast<float>(in_nc[ih * W + iw]);
-      if (v > max_val || max_idx == -1) {
+      if (v > max_val || max_idx == -1 || (isnan(v) && !isnan(max_val))) {
         max_val = v;
         max_idx = ih * W + iw;
       }
@@ -200,6 +201,7 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
   CHECK_EQ(dims.size(), 4) << "MaxPool2d expects 4D NCHW tensor";
 
   const int64_t N = dims[0];
+  CHECK_GE(N, 0);
   const int64_t C = dims[1];
   const int64_t H = dims[2];
   const int64_t W = dims[3];
@@ -231,6 +233,9 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
       std::vector<int64_t>{N, C, out_H, out_W}, DataType::kINT64, device);
 
   const int64_t total_out = N * C * out_H * out_W;
+  if (total_out == 0) {
+    return {output, indices};
+  }
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -262,10 +267,16 @@ std::shared_ptr<Tensor> MaxPool2dBackward(
   core::DeviceGuard guard(device);
   auto grad_input =
       std::make_shared<Tensor>(input_dims, grad_output->Dtype(), device);
+  if (grad_input->NumElements() == 0 || grad_output->NumElements() == 0) {
+    return grad_input;
+  }
   grad_input->Fill(0.0f);
 
   const int64_t total_in = static_cast<int64_t>(grad_input->NumElements());
   const int64_t total_out = static_cast<int64_t>(grad_output->NumElements());
+  if (total_in == 0 || total_out == 0) {
+    return grad_input;
+  }
   const int64_t HW = input_dims[2] * input_dims[3];
   const int64_t out_HW = grad_output->Dims()[2] * grad_output->Dims()[3];
 
@@ -296,6 +307,7 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4) << "AdaptiveAvgPool2d expects 4D NCHW tensor";
   const int64_t N = dims[0];
+  CHECK_GE(N, 0);
   const int64_t C = dims[1];
   const int64_t H = dims[2];
   const int64_t W = dims[3];
@@ -308,6 +320,9 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
   core::DeviceGuard guard(device);
   auto output = std::make_shared<Tensor>(
       std::vector<int64_t>{N, C, out_H, out_W}, input->Dtype(), device);
+  if (output->NumElements() == 0) {
+    return output;
+  }
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -360,6 +375,9 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
   core::DeviceGuard guard(device);
   auto grad_input =
       std::make_shared<Tensor>(input_dims, grad_output->Dtype(), device);
+  if (grad_input->NumElements() == 0 || grad_output->NumElements() == 0) {
+    return grad_input;
+  }
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())

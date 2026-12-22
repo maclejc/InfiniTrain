@@ -17,7 +17,7 @@ namespace infini_train::kernels::cuda {
 template <typename GradT, typename DstT>
 __global__ void AccumulateGradKernel(const GradT *grad_ptr, float rate,
                                      DstT *tensor_ptr, size_t num_elements) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < num_elements) {
     const float cur = common::cuda::Cast<float>(tensor_ptr[idx]);
     const float g = common::cuda::Cast<float>(grad_ptr[idx]);
@@ -28,6 +28,9 @@ __global__ void AccumulateGradKernel(const GradT *grad_ptr, float rate,
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
   size_t num_elements = gradient->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
 
   int threads_per_block = 256;
   int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
@@ -102,6 +105,9 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
   size_t num_elements = grad->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
 
   const float bias_correction_m = 1.0f - std::pow(beta1, t);
   const float bias_correction_v = 1.0f - std::pow(beta2, t);
@@ -164,6 +170,9 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                        float learning_rate, float momentum, float dampening,
                        float weight_decay, bool nesterov, int64_t t) {
   size_t num_elements = grad->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
   int threads_per_block = 256;
   int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
 

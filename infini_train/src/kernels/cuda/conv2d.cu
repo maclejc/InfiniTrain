@@ -650,12 +650,17 @@ __global__ void WinogradInputTransformKernel(const T *__restrict__ src,
     t[3][j] = d[1][j] - d[3][j];
   }
 
+  constexpr float kScale = std::is_same_v<T, __half> ? 0.25f : 1.0f;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    V[(i * 4 + 0) * plane + idx] = common::cuda::Cast<T>(t[i][0] - t[i][2]);
-    V[(i * 4 + 1) * plane + idx] = common::cuda::Cast<T>(t[i][1] + t[i][2]);
-    V[(i * 4 + 2) * plane + idx] = common::cuda::Cast<T>(t[i][2] - t[i][1]);
-    V[(i * 4 + 3) * plane + idx] = common::cuda::Cast<T>(t[i][1] - t[i][3]);
+    V[(i * 4 + 0) * plane + idx] =
+        common::cuda::Cast<T>((t[i][0] - t[i][2]) * kScale);
+    V[(i * 4 + 1) * plane + idx] =
+        common::cuda::Cast<T>((t[i][1] + t[i][2]) * kScale);
+    V[(i * 4 + 2) * plane + idx] =
+        common::cuda::Cast<T>((t[i][2] - t[i][1]) * kScale);
+    V[(i * 4 + 3) * plane + idx] =
+        common::cuda::Cast<T>((t[i][1] - t[i][3]) * kScale);
   }
 }
 
@@ -800,12 +805,15 @@ __global__ void WinogradGradOutputTransformKernel(const T *__restrict__ dy,
       {-d10, -d11},
   };
 
+  constexpr float kScale = std::is_same_v<T, __half> ? 0.25f : 1.0f;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    Delta[(i * 4 + 0) * plane + idx] = common::cuda::Cast<T>(t[i][0]);
-    Delta[(i * 4 + 1) * plane + idx] = common::cuda::Cast<T>(t[i][0] + t[i][1]);
-    Delta[(i * 4 + 2) * plane + idx] = common::cuda::Cast<T>(t[i][0] - t[i][1]);
-    Delta[(i * 4 + 3) * plane + idx] = common::cuda::Cast<T>(-t[i][1]);
+    Delta[(i * 4 + 0) * plane + idx] = common::cuda::Cast<T>(t[i][0] * kScale);
+    Delta[(i * 4 + 1) * plane + idx] =
+        common::cuda::Cast<T>((t[i][0] + t[i][1]) * kScale);
+    Delta[(i * 4 + 2) * plane + idx] =
+        common::cuda::Cast<T>((t[i][0] - t[i][1]) * kScale);
+    Delta[(i * 4 + 3) * plane + idx] = common::cuda::Cast<T>(-t[i][1] * kScale);
   }
 }
 
@@ -952,7 +960,7 @@ void RunWinograd3x3S1P1(Device device, cudaStream_t cuda_stream, DataType dtype,
                      .ldb = static_cast<int>(C_src),
                      .C = M_ws,
                      .ldc = static_cast<int>(P),
-                     .alpha = 1.0f,
+                     .alpha = std::is_same_v<T, __half> ? 4.0f : 1.0f,
                      .beta = 0.0f,
                      .batch_count = 16,
                      .stride_a = static_cast<long long>(C_src * P),
@@ -1024,7 +1032,7 @@ void RunWinograd3x3S1P1WeightGrad(Device device, cudaStream_t cuda_stream,
                      .ldb = static_cast<int>(P),
                      .C = MW_ws,
                      .ldc = static_cast<int>(C_in),
-                     .alpha = 1.0f,
+                     .alpha = std::is_same_v<T, __half> ? 16.0f : 1.0f,
                      .beta = n0 == 0 ? 0.0f : 1.0f,
                      .batch_count = 16,
                      .stride_a = static_cast<long long>(C_in * P),
@@ -1646,6 +1654,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   CHECK_GT(dilation[1], 0);
 
   const int64_t N = in_dims[0];
+  CHECK_GE(N, 0);
   const int64_t C_in = in_dims[1];
   const int64_t H = in_dims[2];
   const int64_t W = in_dims[3];
@@ -1677,6 +1686,9 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const auto dtype = input->Dtype();
   auto output = std::make_shared<Tensor>(
       std::vector<int64_t>{N, C_out, out_H, out_W}, dtype, device);
+  if (output->NumElements() == 0) {
+    return output;
+  }
 
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -2081,6 +2093,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
   const auto &w_dims = weight->Dims();
   const auto &dy_dims = grad_output->Dims();
   const int64_t N = in_dims[0];
+  CHECK_GE(N, 0);
   const int64_t C_in = in_dims[1];
   const int64_t H = in_dims[2];
   const int64_t W = in_dims[3];
@@ -2125,6 +2138,15 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input,
       has_bias ? std::make_shared<Tensor>(std::vector<int64_t>{C_out},
                                           grad_w_dtype, device)
                : nullptr;
+  if (N == 0 || grad_output->NumElements() == 0) {
+    if (grad_weight->NumElements() > 0) {
+      grad_weight->Fill(0.0f);
+    }
+    if (grad_bias && grad_bias->NumElements() > 0) {
+      grad_bias->Fill(0.0f);
+    }
+    return {grad_input, grad_weight, grad_bias};
+  }
 
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(

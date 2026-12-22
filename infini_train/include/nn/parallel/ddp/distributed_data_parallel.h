@@ -45,6 +45,8 @@ class DistributedDataParallel : public nn::Module {
 
   void FinishGradSync();
 
+  void SyncBuffers(bool average_floating_buffers = true);
+
   DistributedDataParallelConfig ddp_config() const;
 
   const std::vector<std::shared_ptr<ParamAndGradBuffer>> &param_grad_buffers()

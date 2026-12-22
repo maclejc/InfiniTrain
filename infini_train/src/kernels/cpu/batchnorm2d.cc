@@ -63,8 +63,13 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input_arg,
   const int64_t C = dims[1];
   const int64_t H = dims[2];
   const int64_t W = dims[3];
+  CHECK_GE(N, 0);
+  CHECK_GE(C, 0);
+  CHECK_GE(H, 0);
+  CHECK_GE(W, 0);
   const int64_t HW = H * W;
   const int64_t M = N * HW;
+  const int64_t total_numel = N * C * HW;
   if (weight) {
     CHECK_EQ(weight->Dims().size(), 1);
     CHECK_EQ(weight->Dims()[0], C);
@@ -79,6 +84,16 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input_arg,
       std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
   auto save_invstd =
       std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
+  if (total_numel == 0) {
+    if (C > 0) {
+      save_mean->Fill(0.0f);
+      save_invstd->Fill(0.0f);
+    }
+    if (orig_dtype != DataType::kFLOAT32) {
+      output = std::make_shared<Tensor>(output->To(orig_dtype));
+    }
+    return {output, save_mean, save_invstd};
+  }
 
   const float *x_ptr = static_cast<const float *>(input->DataPtr());
   const float *w_ptr =
@@ -145,15 +160,14 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input_arg,
     const float mean_f = static_cast<float>(mean_val);
     const float invstd_f = static_cast<float>(invstd);
     const float scale = gamma * invstd_f;
-    const float shift = beta - mean_f * scale;
 
     for (int64_t n = 0; n < N; ++n) {
       const float *x_nc = x_ptr + (n * C + c) * HW;
       float *y_nc = y_ptr + (n * C + c) * HW;
       for (int64_t hw = 0; hw < HW; ++hw) {
-        float val = x_nc[hw] * scale + shift;
+        float val = (x_nc[hw] - mean_f) * scale + beta;
         if (activation == 1) {
-          val = val > 0.0f ? val : 0.0f;
+          val = !(val <= 0.0f) ? val : 0.0f;
         } else if (activation == 2) {
           val = val <= 0.0f ? 0.0f : (val >= 6.0f ? 6.0f : val);
         }
@@ -208,14 +222,30 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input_arg,
   const int64_t C = dims[1];
   const int64_t H = dims[2];
   const int64_t W = dims[3];
+  CHECK_GE(N, 0);
+  CHECK_GE(C, 0);
+  CHECK_GE(H, 0);
+  CHECK_GE(W, 0);
   const int64_t HW = H * W;
   const int64_t M = N * HW;
+  const int64_t total_numel = N * C * HW;
 
   auto grad_input = std::make_shared<Tensor>(dims, DataType::kFLOAT32);
   auto grad_weight =
       std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
   auto grad_bias =
       std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
+  if (total_numel == 0) {
+    if (C > 0) {
+      grad_weight->Fill(0.0f);
+      grad_bias->Fill(0.0f);
+    }
+    if (orig_dtype != DataType::kFLOAT32) {
+      grad_input = std::make_shared<Tensor>(grad_input->To(orig_dtype));
+    }
+    return {grad_input, affine ? grad_weight : nullptr,
+            affine ? grad_bias : nullptr};
+  }
 
   const float *x_ptr = static_cast<const float *>(input->DataPtr());
   const float *w_ptr =
@@ -239,18 +269,19 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input_arg,
   }
 
   auto mask_dy = [activation, quantize_fn](float x_val, float dy_val,
-                                           float scale, float shift) -> float {
+                                           float mean_f, float scale,
+                                           float beta_f) -> float {
     if (activation == 0) {
       return dy_val;
     }
-    float z = x_val * scale + shift;
+    float z = (x_val - mean_f) * scale + beta_f;
     if (quantize_fn != nullptr) {
       z = quantize_fn(z);
     }
     if (activation == 1) {
-      return z > 0.0f ? dy_val : 0.0f;
+      return !(z <= 0.0f) ? dy_val : 0.0f;
     }
-    return (z > 0.0f && z < 6.0f) ? dy_val : 0.0f;
+    return (z <= 0.0f || z >= 6.0f) ? 0.0f : dy_val;
   };
 
 #pragma omp parallel for if (C >= 16)
@@ -259,8 +290,9 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input_arg,
     const double invstd_c = static_cast<double>(si_ptr[c]);
     const double gamma_c = w_ptr ? static_cast<double>(w_ptr[c]) : 1.0;
     const double beta_c = b_ptr ? static_cast<double>(b_ptr[c]) : 0.0;
+    const float mean_f = static_cast<float>(mean_c);
+    const float beta_f = static_cast<float>(beta_c);
     const float scale_f = static_cast<float>(gamma_c * invstd_c);
-    const float shift_f = static_cast<float>(beta_c - mean_c * scale_f);
 
     double d_beta = 0.0;
     double d_gamma = 0.0;
@@ -268,8 +300,8 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input_arg,
       const float *x_nc = x_ptr + (n * C + c) * HW;
       const float *dy_nc = dy_ptr + (n * C + c) * HW;
       for (int64_t hw = 0; hw < HW; ++hw) {
-        const double dy =
-            static_cast<double>(mask_dy(x_nc[hw], dy_nc[hw], scale_f, shift_f));
+        const double dy = static_cast<double>(
+            mask_dy(x_nc[hw], dy_nc[hw], mean_f, scale_f, beta_f));
         const double x_hat =
             (static_cast<double>(x_nc[hw]) - mean_c) * invstd_c;
         d_beta += dy;
@@ -287,7 +319,7 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input_arg,
         float *dx_nc = dx_ptr + (n * C + c) * HW;
         for (int64_t hw = 0; hw < HW; ++hw) {
           const double dy = static_cast<double>(
-              mask_dy(x_nc[hw], dy_nc[hw], scale_f, shift_f));
+              mask_dy(x_nc[hw], dy_nc[hw], mean_f, scale_f, beta_f));
           const double x_hat =
               (static_cast<double>(x_nc[hw]) - mean_c) * invstd_c;
           dx_nc[hw] = static_cast<float>(
@@ -301,7 +333,8 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input_arg,
         const float *dy_nc = dy_ptr + (n * C + c) * HW;
         float *dx_nc = dx_ptr + (n * C + c) * HW;
         for (int64_t hw = 0; hw < HW; ++hw) {
-          const float dy = mask_dy(x_nc[hw], dy_nc[hw], scale_f, shift_f);
+          const float dy =
+              mask_dy(x_nc[hw], dy_nc[hw], mean_f, scale_f, beta_f);
           dx_nc[hw] = dy * scale;
         }
       }

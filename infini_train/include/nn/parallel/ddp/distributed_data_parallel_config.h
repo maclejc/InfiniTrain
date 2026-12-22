@@ -27,6 +27,12 @@ class DistributedDataParallelConfig {
   // Whether to enable gradient bucketing.
   bool gradient_bucketing_enabled = true;
 
+  // Whether to synchronize module buffers from group rank 0 before training
+  // forward passes. Disabled by default to preserve collective counts on
+  // buffer-free models; enable for BatchNorm-based vision training when
+  // desired.
+  bool broadcast_buffers = false;
+
   // Handle unused parameters (e.g., sparsely routed MoE experts, even with
   // EP=1). Does not traverse the autograd graph to detect unused parameters.
   // Requires overlap_grad_reduce=false; supports ZeRO-0/1/2.

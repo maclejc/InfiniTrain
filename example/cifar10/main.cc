@@ -31,6 +31,7 @@
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/grad_scaler.h"
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/modules/activations.h"
@@ -175,16 +176,28 @@ float ScalarLoss(const std::shared_ptr<Tensor> &loss_tensor) {
   return *static_cast<const float *>(cpu_t.DataPtr());
 }
 
-void SyncDdpBatchNormBuffers(nn::Module &raw_mod,
-                             const parallel::ProcessGroup *ddp_pg) {
+void SyncDdpBatchNormBuffers(
+    nn::Module &raw_mod,
+    const std::shared_ptr<parallel::DistributedDataParallel> &ddp_model,
+    const parallel::ProcessGroup *ddp_pg) {
+  if (ddp_model != nullptr) {
+    ddp_model->SyncBuffers(/*average_floating_buffers=*/true);
+    return;
+  }
   if (ddp_pg == nullptr) {
     return;
   }
   for (const auto &[_, buf] : raw_mod.NamedBuffers()) {
+    if (!buf || buf->NumElements() == 0) {
+      continue;
+    }
     const DataType dt = buf->Dtype();
-    if (dt == DataType::kFLOAT32 || dt == DataType::kFLOAT16 ||
-        dt == DataType::kBFLOAT16) {
+    if (dt == DataType::kFLOAT32 || dt == DataType::kFLOAT64 ||
+        dt == DataType::kFLOAT16 || dt == DataType::kBFLOAT16) {
       parallel::comm::AllReduce(buf, parallel::comm::ReduceOpType::kAvg,
+                                ddp_pg);
+    } else if (dt == DataType::kINT64 || dt == DataType::kINT32) {
+      parallel::comm::AllReduce(buf, parallel::comm::ReduceOpType::kMax,
                                 ddp_pg);
     }
   }
@@ -974,10 +987,12 @@ void TrainWorker(const parallel::Rank &rank) {
   }
 
   std::shared_ptr<nn::Module> raw_model = model;
+  std::shared_ptr<parallel::DistributedDataParallel> ddp_model;
   if (ddp_world_size > 1) {
     auto ddp_config = parallel::DistributedDataParallelConfig{};
-    model = std::make_shared<parallel::DistributedDataParallel>(model, rank,
-                                                                ddp_config);
+    ddp_model = std::make_shared<parallel::DistributedDataParallel>(model, rank,
+                                                                    ddp_config);
+    model = ddp_model;
   }
 
   auto optimizer = std::make_shared<optimizers::SGD>(
@@ -992,6 +1007,7 @@ void TrainWorker(const parallel::Rank &rank) {
 
   int64_t start_epoch = 0;
   int64_t global_step = 0;
+  int64_t consumed_samples = 0;
   if (!FLAGS_load.empty() && !FLAGS_load.ends_with(".bin") &&
       !FLAGS_load.ends_with(".ckpt") && !FLAGS_load.ends_with(".safetensors")) {
     TrainerState state;
@@ -1004,10 +1020,14 @@ void TrainWorker(const parallel::Rank &rank) {
     }
     LoadExtraState(FLAGS_load, start_epoch, global_step, *train_dataset,
                    ddp_rank);
+    consumed_samples = state.consumed_train_samples > 0
+                           ? state.consumed_train_samples
+                           : (global_step * FLAGS_batch_size * ddp_world_size);
     if (rank.IsMainRank()) {
       LOG(INFO) << "Resumed checkpoint from " << FLAGS_load
                 << " | next_epoch=" << start_epoch
                 << " | global_step=" << global_step
+                << " | consumed_samples=" << consumed_samples
                 << " | lr=" << scheduler->learning_rate();
     }
   }
@@ -1019,28 +1039,36 @@ void TrainWorker(const parallel::Rank &rank) {
   auto evaluate = [&]() -> std::pair<float, float> {
     autograd::NoGradGuard no_grad;
     model->Eval();
-    DistributedDataLoader test_loader(
-        test_dataset, static_cast<size_t>(FLAGS_batch_size),
-        static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size));
+    raw_model->Eval();
+    const size_t test_n = test_dataset->Size();
+    std::vector<size_t> rank_indices;
+    rank_indices.reserve((test_n + static_cast<size_t>(ddp_world_size) - 1) /
+                         static_cast<size_t>(ddp_world_size));
+    for (size_t idx = static_cast<size_t>(ddp_rank); idx < test_n;
+         idx += static_cast<size_t>(ddp_world_size)) {
+      rank_indices.push_back(idx);
+    }
+
+    const size_t chunk_bs = static_cast<size_t>(FLAGS_batch_size);
     double loss_sum = 0.0;
     int64_t correct_sum = 0;
     int64_t total_samples = 0;
-    for (const auto &[raw_x, raw_y] : test_loader) {
+    for (size_t off = 0; off < rank_indices.size(); off += chunk_bs) {
+      const size_t end = std::min(off + chunk_bs, rank_indices.size());
+      std::vector<size_t> batch_indices(rank_indices.begin() + off,
+                                        rank_indices.begin() + end);
+      auto [raw_x, raw_y] = test_dataset->GetBatch(batch_indices);
       const int64_t b = raw_x->Dims()[0];
-      auto x = std::make_shared<Tensor>(
-          raw_x
-              ->View({b, CIFAR10Dataset::kChannels, CIFAR10Dataset::kHeight,
-                      CIFAR10Dataset::kWidth})
-              ->To(device));
+      auto x = std::make_shared<Tensor>(raw_x->To(device));
       auto y = std::make_shared<Tensor>(raw_y->View({b})->To(device));
       std::shared_ptr<Tensor> logits;
       std::shared_ptr<Tensor> loss;
       if (dtype != DataType::kFLOAT32) {
         infini_train::AutocastGuard autocast_guard(device.type(), dtype);
-        logits = (*model)({x})[0];
+        logits = (*raw_model)({x})[0];
         loss = criterion.Forward({logits, y})[0];
       } else {
-        logits = (*model)({x})[0];
+        logits = (*raw_model)({x})[0];
         loss = criterion.Forward({logits, y})[0];
       }
       loss_sum += static_cast<double>(ScalarLoss(loss)) * b;
@@ -1049,20 +1077,21 @@ void TrainWorker(const parallel::Rank &rank) {
     }
     if (ddp_world_size > 1 && ddp_pg != nullptr) {
       auto stats = std::make_shared<Tensor>(std::vector<int64_t>{3},
-                                            DataType::kFLOAT32, Device());
-      auto *sp = static_cast<float *>(stats->DataPtr());
-      sp[0] = static_cast<float>(loss_sum);
-      sp[1] = static_cast<float>(correct_sum);
-      sp[2] = static_cast<float>(total_samples);
+                                            DataType::kFLOAT64, Device());
+      auto *sp = static_cast<double *>(stats->DataPtr());
+      sp[0] = loss_sum;
+      sp[1] = static_cast<double>(correct_sum);
+      sp[2] = static_cast<double>(total_samples);
       auto stats_dev = std::make_shared<Tensor>(stats->To(device));
       parallel::comm::AllReduce(stats_dev, parallel::comm::ReduceOpType::kSum,
                                 ddp_pg);
       Tensor stats_cpu = stats_dev->To(Device());
-      const float *rp = static_cast<const float *>(stats_cpu.DataPtr());
+      const double *rp = static_cast<const double *>(stats_cpu.DataPtr());
       loss_sum = rp[0];
       correct_sum = static_cast<int64_t>(std::llround(rp[1]));
       total_samples = static_cast<int64_t>(std::llround(rp[2]));
     }
+    CHECK_EQ(total_samples, static_cast<int64_t>(test_n));
     const float avg_loss =
         total_samples > 0 ? static_cast<float>(loss_sum / total_samples) : 0.0f;
     const float acc =
@@ -1076,9 +1105,10 @@ void TrainWorker(const parallel::Rank &rank) {
     auto [test_loss, test_acc] = evaluate();
     if (rank.IsMainRank()) {
       LOG(INFO) << std::format(
-          "[Eval] model={} | device={} | dtype={} | test_loss={:.4f} | "
-          "test_acc={:.2f}%",
-          FLAGS_model, FLAGS_device, FLAGS_dtype, test_loss, test_acc);
+          "[Eval] model={} | device={} | dtype={} | samples={} | "
+          "test_loss={:.4f} | test_acc={:.2f}%",
+          FLAGS_model, FLAGS_device, FLAGS_dtype, test_dataset->Size(),
+          test_loss, test_acc);
     }
     return;
   }
@@ -1233,7 +1263,7 @@ void TrainWorker(const parallel::Rank &rank) {
 
     const auto epoch_start = std::chrono::high_resolution_clock::now();
     impl->ResetMemPoolHighWatermarks(device);
-    double epoch_loss_sum = 0.0;
+    auto epoch_loss_acc = ScalarTensor(0.0f, device);
     int64_t epoch_samples = 0;
     int64_t step_in_epoch = 0;
 
@@ -1255,32 +1285,51 @@ void TrainWorker(const parallel::Rank &rank) {
       scaler.Step(*optimizer, ddp_pg);
       scaler.Update();
 
-      float lossf = ScalarLoss(loss);
-      if (ddp_world_size > 1 && ddp_pg != nullptr) {
-        auto lt = ScalarTensor(lossf, device);
-        parallel::comm::AllReduce(lt, parallel::comm::ReduceOpType::kAvg,
-                                  ddp_pg);
-        lossf = ScalarLoss(lt);
+      {
+        autograd::NoGradGuard no_grad;
+        auto loss_det = loss->Detach();
+        auto loss_f32 =
+            loss_det->Dtype() == DataType::kFLOAT32
+                ? loss_det
+                : std::make_shared<Tensor>(loss_det->To(DataType::kFLOAT32));
+        auto loss_1d = loss_f32->Dims().empty()
+                           ? std::make_shared<Tensor>(*loss_f32, 0,
+                                                      std::vector<int64_t>{1})
+                           : loss_f32;
+        core::DeviceGuard guard(device);
+        Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
+                                          loss_1d, static_cast<float>(b),
+                                          epoch_loss_acc);
       }
 
-      epoch_loss_sum += static_cast<double>(lossf) * b;
       epoch_samples += b;
+      consumed_samples += b * ddp_world_size;
       ++step_in_epoch;
       ++global_step;
 
-      if (rank.IsMainRank() && FLAGS_log_interval > 0 &&
+      if (FLAGS_log_interval > 0 &&
           (step_in_epoch % FLAGS_log_interval == 0 || step_in_epoch == 1)) {
-        const auto now = std::chrono::high_resolution_clock::now();
-        const double step_ms =
-            std::chrono::duration<double, std::milli>(now - step_start).count();
-        const double step_imgs_s =
-            (static_cast<double>(b * ddp_world_size) * 1000.0) /
-            std::max(step_ms, 1e-3);
-        LOG(INFO) << std::format(
-            "epoch {:2d}/{} | step {:5d} | lr {:.5f} | train_loss {:.4f} | "
-            "{:.2f} ms | {:.1f} imgs/s",
-            epoch + 1, FLAGS_epochs, global_step, optimizer->learning_rate(),
-            lossf, step_ms, step_imgs_s);
+        float lossf = ScalarLoss(loss);
+        if (ddp_world_size > 1 && ddp_pg != nullptr) {
+          auto lt = ScalarTensor(lossf, device);
+          parallel::comm::AllReduce(lt, parallel::comm::ReduceOpType::kAvg,
+                                    ddp_pg);
+          lossf = ScalarLoss(lt);
+        }
+        if (rank.IsMainRank()) {
+          const auto now = std::chrono::high_resolution_clock::now();
+          const double step_ms =
+              std::chrono::duration<double, std::milli>(now - step_start)
+                  .count();
+          const double step_imgs_s =
+              (static_cast<double>(b * ddp_world_size) * 1000.0) /
+              std::max(step_ms, 1e-3);
+          LOG(INFO) << std::format(
+              "epoch {:2d}/{} | step {:5d} | lr {:.5f} | train_loss {:.4f} | "
+              "{:.2f} ms | {:.1f} imgs/s",
+              epoch + 1, FLAGS_epochs, global_step, optimizer->learning_rate(),
+              lossf, step_ms, step_imgs_s);
+        }
       }
     };
 
@@ -1329,15 +1378,31 @@ void TrainWorker(const parallel::Rank &rank) {
         std::chrono::duration<double>(epoch_end - epoch_start).count();
     auto [used_mb, reserved_mb] = impl->GetMemPoolPeakMB(device);
 
+    double epoch_loss_sum = static_cast<double>(ScalarLoss(epoch_loss_acc));
+    int64_t total_epoch_samples = epoch_samples;
+    if (ddp_world_size > 1 && ddp_pg != nullptr) {
+      auto stats = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                            DataType::kFLOAT64, Device());
+      auto *sp = static_cast<double *>(stats->DataPtr());
+      sp[0] = epoch_loss_sum;
+      sp[1] = static_cast<double>(epoch_samples);
+      auto stats_dev = std::make_shared<Tensor>(stats->To(device));
+      parallel::comm::AllReduce(stats_dev, parallel::comm::ReduceOpType::kSum,
+                                ddp_pg);
+      Tensor stats_cpu = stats_dev->To(Device());
+      const double *rp = static_cast<const double *>(stats_cpu.DataPtr());
+      epoch_loss_sum = rp[0];
+      total_epoch_samples = static_cast<int64_t>(std::llround(rp[1]));
+    }
     const float train_loss =
-        epoch_samples > 0 ? static_cast<float>(epoch_loss_sum / epoch_samples)
-                          : 0.0f;
+        total_epoch_samples > 0
+            ? static_cast<float>(epoch_loss_sum / total_epoch_samples)
+            : 0.0f;
     const double epoch_imgs_s =
-        static_cast<double>(epoch_samples * ddp_world_size) /
-        std::max(epoch_sec, 1e-6);
+        static_cast<double>(total_epoch_samples) / std::max(epoch_sec, 1e-6);
 
     if (ddp_world_size > 1 && ddp_pg != nullptr) {
-      SyncDdpBatchNormBuffers(*raw_model, ddp_pg);
+      SyncDdpBatchNormBuffers(*raw_model, ddp_model, ddp_pg);
     }
     auto [test_loss, test_acc] = evaluate();
     if (rank.IsMainRank()) {
@@ -1366,8 +1431,7 @@ void TrainWorker(const parallel::Rank &rank) {
         const auto ckpt_dir = std::filesystem::path(FLAGS_save) /
                               std::format("epoch_{:02d}", epoch + 1);
         TrainerState st{.global_step = global_step,
-                        .consumed_train_samples =
-                            global_step * FLAGS_batch_size * ddp_world_size,
+                        .consumed_train_samples = consumed_samples,
                         .ddp_size = ddp_world_size};
         Checkpoint::Save(ckpt_dir, *model, optimizer.get(), st,
                          scheduler.get());
@@ -1401,8 +1465,7 @@ void TrainWorker(const parallel::Rank &rank) {
       }
     } else {
       TrainerState st{.global_step = global_step,
-                      .consumed_train_samples =
-                          global_step * FLAGS_batch_size * ddp_world_size,
+                      .consumed_train_samples = consumed_samples,
                       .ddp_size = ddp_world_size};
       Checkpoint::Save(FLAGS_save, *model, optimizer.get(), st,
                        scheduler.get());

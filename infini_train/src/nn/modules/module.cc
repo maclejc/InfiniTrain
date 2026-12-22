@@ -468,17 +468,21 @@ std::vector<std::shared_ptr<Tensor>> Module::operator()(
 }
 
 void Module::To(Device device) {
-  if (device == device_) {
-    return;
-  }
-
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_parameters;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_buffers;
   for (auto &[name, param] : parameters_) {
-    new_parameters.emplace(name, std::make_shared<Tensor>(param->To(device)));
+    if (param && param->GetDevice() != device) {
+      new_parameters.emplace(name, std::make_shared<Tensor>(param->To(device)));
+    } else {
+      new_parameters.emplace(name, param);
+    }
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(device)));
+    if (buffer && buffer->GetDevice() != device) {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(device)));
+    } else {
+      new_buffers.emplace(name, buffer);
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);

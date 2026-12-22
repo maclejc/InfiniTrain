@@ -841,14 +841,22 @@ TEST_P(VisionOpsTest, MultiChunkWinogradVsNaiveConv2d) {
         had_prev = true;
         prev = old;
       }
+#ifdef _WIN32
+      _putenv_s(k, val);
+#else
       setenv(k, val, 1);
+#endif
     }
     ~ScopedEnv() {
+#ifdef _WIN32
+      _putenv_s(key.c_str(), had_prev ? prev.c_str() : "");
+#else
       if (had_prev) {
         setenv(key.c_str(), prev.c_str(), 1);
       } else {
         unsetenv(key.c_str());
       }
+#endif
     }
   };
 
@@ -933,6 +941,288 @@ TEST_P(VisionOpsTest, MultiChunkWinogradVsNaiveConv2d) {
         }
       }
     }
+  }
+}
+
+TEST_P(VisionOpsTest, BatchNorm2dHighOffsetWelfordStability) {
+  const auto dev = GetDevice();
+  constexpr int64_t N = 4;
+  constexpr int64_t C = 2;
+  constexpr int64_t H = 16;
+  constexpr int64_t W = 16;
+  constexpr int64_t M = N * H * W;
+  constexpr float kOffset = 1000.0f;
+  constexpr float kAmp = 0.01f;
+
+  // Alternating +kAmp / -kAmp around kOffset: exact mean=kOffset, var=kAmp^2
+  std::vector<float> x_vals(static_cast<size_t>(N * C * H * W));
+  for (int64_t n = 0; n < N; ++n) {
+    for (int64_t c = 0; c < C; ++c) {
+      const float base = kOffset + static_cast<float>(c) * 200.0f;
+      for (int64_t i = 0; i < H * W; ++i) {
+        const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+        x_vals[static_cast<size_t>(((n * C + c) * H * W) + i)] =
+            base + sign * kAmp;
+      }
+    }
+  }
+
+  auto bn = std::make_shared<nn::BatchNorm2d>(C, 1e-5f, 1.0f, dev, true, true);
+  bn->Train(true);
+  auto x = MakeTensor({N, C, H, W}, x_vals, dev, true);
+  auto y = bn->Forward({x})[0];
+
+  const float expected_var =
+      kAmp * kAmp * static_cast<float>(M) / static_cast<float>(M - 1);
+  test::ExpectTensorNear(bn->buffer("running_mean"),
+                         {kOffset, kOffset + 200.0f}, 1e-2f);
+  test::ExpectTensorNear(bn->buffer("running_var"),
+                         {expected_var, expected_var}, 1e-6f);
+
+  const float expected_y = kAmp / std::sqrt(kAmp * kAmp + 1e-5f);
+  auto y_cpu = y->To(Device());
+  const float *yp = static_cast<const float *>(y_cpu.DataPtr());
+  for (size_t i = 0; i < y_cpu.NumElements(); ++i) {
+    const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+    ASSERT_TRUE(std::isfinite(yp[i]));
+    EXPECT_NEAR(yp[i], sign * expected_y, 1e-3f);
+  }
+
+  BackwardOnes(y);
+  auto dx_cpu = x->grad()->To(Device());
+  const float *dxp = static_cast<const float *>(dx_cpu.DataPtr());
+  for (size_t i = 0; i < dx_cpu.NumElements(); ++i) {
+    ASSERT_TRUE(std::isfinite(dxp[i]));
+    EXPECT_NEAR(dxp[i], 0.0f, 1e-3f);
+  }
+}
+
+TEST_P(VisionOpsTest, NaNPropagationInActivationsPoolingAndBatchNorm) {
+  const auto dev = GetDevice();
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+  // 1) ReLU & ReLU6 NaN propagation (matching PyTorch ATen semantics)
+  {
+    auto x1 = MakeTensor({4}, {qnan, -1.0f, 2.0f, 7.0f}, dev, true);
+    auto y1 = nn::ReLU().Forward({x1})[0];
+    auto y1_cpu = y1->To(Device());
+    const float *y1p = static_cast<const float *>(y1_cpu.DataPtr());
+    EXPECT_TRUE(std::isnan(y1p[0]));
+    EXPECT_FLOAT_EQ(y1p[1], 0.0f);
+    EXPECT_FLOAT_EQ(y1p[2], 2.0f);
+    EXPECT_FLOAT_EQ(y1p[3], 7.0f);
+    BackwardOnes(y1);
+    auto dx1_cpu = x1->grad()->To(Device());
+    const float *dx1p = static_cast<const float *>(dx1_cpu.DataPtr());
+    EXPECT_FLOAT_EQ(dx1p[0], 1.0f);
+    EXPECT_FLOAT_EQ(dx1p[1], 0.0f);
+    EXPECT_FLOAT_EQ(dx1p[2], 1.0f);
+    EXPECT_FLOAT_EQ(dx1p[3], 1.0f);
+
+    auto x2 = MakeTensor({4}, {qnan, -1.0f, 2.0f, 7.0f}, dev, true);
+    auto y2 = nn::ReLU6().Forward({x2})[0];
+    auto y2_cpu = y2->To(Device());
+    const float *y2p = static_cast<const float *>(y2_cpu.DataPtr());
+    EXPECT_TRUE(std::isnan(y2p[0]));
+    EXPECT_FLOAT_EQ(y2p[1], 0.0f);
+    EXPECT_FLOAT_EQ(y2p[2], 2.0f);
+    EXPECT_FLOAT_EQ(y2p[3], 6.0f);
+    BackwardOnes(y2);
+    auto dx2_cpu = x2->grad()->To(Device());
+    const float *dx2p = static_cast<const float *>(dx2_cpu.DataPtr());
+    EXPECT_FLOAT_EQ(dx2p[0], 1.0f);
+    EXPECT_FLOAT_EQ(dx2p[1], 0.0f);
+    EXPECT_FLOAT_EQ(dx2p[2], 1.0f);
+    EXPECT_FLOAT_EQ(dx2p[3], 0.0f);
+  }
+
+  // 2) MaxPool2d NaN propagation
+  {
+    auto x = MakeTensor({1, 1, 2, 2}, {1.0f, qnan, 3.0f, 2.0f}, dev, true);
+    auto y = nn::MaxPool2d(2, 2, 0).Forward({x})[0];
+    auto y_cpu = y->To(Device());
+    const float *yp = static_cast<const float *>(y_cpu.DataPtr());
+    EXPECT_TRUE(std::isnan(yp[0]));
+    BackwardOnes(y);
+    auto dx_cpu = x->grad()->To(Device());
+    const float *dxp = static_cast<const float *>(dx_cpu.DataPtr());
+    EXPECT_FLOAT_EQ(dxp[0], 0.0f);
+    EXPECT_FLOAT_EQ(dxp[1], 1.0f);
+    EXPECT_FLOAT_EQ(dxp[2], 0.0f);
+    EXPECT_FLOAT_EQ(dxp[3], 0.0f);
+  }
+
+  // 3) Fused BatchNorm2d + ReLU / ReLU6 NaN propagation
+  for (const auto act : {nn::BnActivation::kRelu, nn::BnActivation::kRelu6}) {
+    auto bn =
+        std::make_shared<nn::BatchNorm2d>(1, 1e-5f, 0.1f, dev, true, true);
+    bn->set_activation(act);
+    bn->Eval();
+    auto x = MakeTensor({1, 1, 2, 2}, {qnan, -1.0f, 2.0f, 7.0f}, dev, true);
+    auto y = bn->Forward({x})[0];
+    auto y_cpu = y->To(Device());
+    const float *yp = static_cast<const float *>(y_cpu.DataPtr());
+    EXPECT_TRUE(std::isnan(yp[0]));
+    BackwardOnes(y);
+    auto dx_cpu = x->grad()->To(Device());
+    const float *dxp = static_cast<const float *>(dx_cpu.DataPtr());
+    EXPECT_TRUE(std::isfinite(dxp[0]) && dxp[0] > 0.0f);
+  }
+}
+
+TEST_P(VisionOpsTest, WinogradFp16HighScaleGradNoOverflow) {
+  const auto dev = GetDevice();
+  if (!IsAccelerator()) {
+    GTEST_SKIP() << "Winograd CUDA kernel test runs on accelerator";
+  }
+
+  struct ScopedEnv {
+    std::string key;
+    std::string prev;
+    bool had_prev = false;
+    explicit ScopedEnv(const char *k, const char *val) : key(k) {
+      if (const char *old = std::getenv(k)) {
+        had_prev = true;
+        prev = old;
+      }
+#ifdef _WIN32
+      _putenv_s(k, val);
+#else
+      setenv(k, val, 1);
+#endif
+    }
+    ~ScopedEnv() {
+#ifdef _WIN32
+      _putenv_s(key.c_str(), had_prev ? prev.c_str() : "");
+#else
+      if (had_prev) {
+        setenv(key.c_str(), prev.c_str(), 1);
+      } else {
+        unsetenv(key.c_str());
+      }
+#endif
+    }
+  };
+
+  constexpr int64_t N = 4;
+  constexpr int64_t C = 16;
+  constexpr int64_t H = 8;
+  constexpr int64_t W = 8;
+
+  std::vector<float> x_vals(N * C * H * W);
+  std::vector<float> w_vals(C * C * 9);
+  std::vector<float> gy_vals(N * C * H * W);
+  for (size_t i = 0; i < x_vals.size(); ++i) {
+    x_vals[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.01f;
+  }
+  for (size_t i = 0; i < w_vals.size(); ++i) {
+    w_vals[i] = static_cast<float>(static_cast<int>(i % 5) - 2) * 0.005f;
+  }
+  // 4 * 30000 = 120000 > 65504: overflows unscaled FP16 Winograd transforms.
+  for (size_t i = 0; i < gy_vals.size(); ++i) {
+    gy_vals[i] = (i % 2 == 0) ? 30000.0f : -30000.0f;
+  }
+
+  auto run_algo = [&](const char *algo_name) {
+    ScopedEnv env("INFINITRAIN_CONV2D_ALGO", algo_name);
+    auto conv = std::make_shared<nn::Conv2d>(C, C, 3, 1, 1, 1, 1, false, dev);
+    conv->mutable_parameter("weight")->get()->CopyFrom(
+        *MakeTensor({C, C, 3, 3}, w_vals, dev, false));
+    auto x = MakeTensor({N, C, H, W}, x_vals, dev, true);
+    std::shared_ptr<Tensor> y;
+    {
+      AutocastGuard guard(dev.type(), DataType::kFLOAT16);
+      y = conv->Forward({x})[0];
+    }
+    auto gy_f16 = std::make_shared<Tensor>(
+        MakeTensor({N, C, H, W}, gy_vals, dev, false)->To(DataType::kFLOAT16));
+    y->Backward(gy_f16);
+    auto to_vec = [](const std::shared_ptr<Tensor> &t) {
+      auto cpu = std::make_shared<Tensor>(t->To(Device()));
+      auto c = cpu->To(DataType::kFLOAT32);
+      const auto *p = static_cast<const float *>(c.DataPtr());
+      return std::vector<float>(p, p + c.NumElements());
+    };
+    return std::pair<std::vector<float>, std::vector<float>>{
+        to_vec(x->grad()), to_vec(conv->parameter("weight")->grad())};
+  };
+
+  const auto [wino_dx, wino_dw] = run_algo("winograd");
+  const auto [naive_dx, naive_dw] = run_algo("naive");
+  for (size_t i = 0; i < wino_dx.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(wino_dx[i])) << "dx overflow at " << i;
+    EXPECT_NEAR(wino_dx[i], naive_dx[i], 1.0f + 2e-2f * std::abs(naive_dx[i]));
+  }
+  // Bound cancellation noise relative to operand magnitude (N*H*W * max|x| *
+  // max|gy|).
+  const float dw_scale = static_cast<float>(N * H * W) * 0.03f * 30000.0f;
+  for (size_t i = 0; i < wino_dw.size(); ++i) {
+    ASSERT_TRUE(std::isfinite(wino_dw[i])) << "dw overflow at " << i;
+    EXPECT_NEAR(wino_dw[i], naive_dw[i],
+                2e-4f * dw_scale + 2e-2f * std::abs(naive_dw[i]));
+  }
+}
+
+TEST_P(VisionOpsTest, GradScalerDedupFp16ScaleAndModuleToDevice) {
+  const auto dev = GetDevice();
+
+  // 1) Shared/tied parameter deduplication in GradScaler::Unscale
+  {
+    auto w = MakeTensor({2}, {1.0f, -2.0f}, dev, true);
+    w->set_grad(MakeTensor({2}, {16.0f, -32.0f}, dev, false));
+    optimizers::SGD opt(NamedParameterList{{"w1", w}, {"w2", w}}, 0.5f);
+    GradScaler scaler(8.0f, 2.0f, 0.5f, 10, true);
+    scaler.Unscale(opt);
+    test::ExpectTensorNear(w->grad(), {2.0f, -4.0f}, 1e-5f);
+  }
+
+  // 2) FP16 scalar loss scaling promotes to FP32 without overflow (2.5 * 32768
+  // = 81920 > 65504)
+  {
+    auto w_f32 = MakeTensor({1}, {2.5f}, dev, true);
+    auto w_f16 = std::make_shared<Tensor>(w_f32->To(DataType::kFLOAT16));
+    w_f16->set_requires_grad(true);
+    GradScaler scaler(32768.0f, 2.0f, 0.5f, 10, true);
+    auto scaled = scaler.Scale(w_f16);
+    EXPECT_EQ(scaled->Dtype(), DataType::kFLOAT32);
+    auto scaled_cpu = scaled->To(Device());
+    EXPECT_FLOAT_EQ(*static_cast<const float *>(scaled_cpu.DataPtr()),
+                    81920.0f);
+    auto seed = MakeTensor({1}, {1.0f}, dev, false);
+    scaled->Backward(seed);
+    ASSERT_NE(w_f16->grad(), nullptr);
+    auto g_cpu = std::make_shared<Tensor>(w_f16->grad()->To(Device()));
+    auto g_f32 = g_cpu->To(DataType::kFLOAT32);
+    EXPECT_FLOAT_EQ(*static_cast<const float *>(g_f32.DataPtr()), 32768.0f);
+  }
+
+  // 3) Module::To(Device) migrates child submodule added on CPU even if parent
+  // already targets dev
+  {
+    auto child = std::make_shared<nn::BatchNorm2d>(2, 1e-5f, 0.1f, Device());
+    auto seq = std::make_shared<nn::Sequential>(
+        std::vector<std::shared_ptr<nn::Module>>{child});
+    seq->To(dev);
+    EXPECT_EQ(child->parameter("weight")->GetDevice(), dev);
+    EXPECT_EQ(child->buffer("running_mean")->GetDevice(), dev);
+  }
+
+  // 4) Empty 0-batch guards across vision ops
+  {
+    auto x0 = std::make_shared<Tensor>(std::vector<int64_t>{0, 2, 4, 4},
+                                       DataType::kFLOAT32, dev, true);
+    nn::Conv2d conv(2, 3, 3, 1, 1, 1, 1, true, dev);
+    auto c0 = conv.Forward({x0})[0];
+    EXPECT_EQ(c0->Dims(), (std::vector<int64_t>{0, 3, 4, 4}));
+    nn::BatchNorm2d bn(3, 1e-5f, 0.1f, dev, true, true);
+    auto b0 = bn.Forward({c0})[0];
+    EXPECT_EQ(b0->Dims(), (std::vector<int64_t>{0, 3, 4, 4}));
+    auto r0 = nn::ReLU().Forward({b0})[0];
+    EXPECT_EQ(r0->Dims(), (std::vector<int64_t>{0, 3, 4, 4}));
+    auto p0 = nn::MaxPool2d(2, 2, 0).Forward({r0})[0];
+    EXPECT_EQ(p0->Dims(), (std::vector<int64_t>{0, 3, 2, 2}));
+    auto g0 = nn::AdaptiveAvgPool2d(1).Forward({p0})[0];
+    EXPECT_EQ(g0->Dims(), (std::vector<int64_t>{0, 3, 1, 1}));
   }
 }
 

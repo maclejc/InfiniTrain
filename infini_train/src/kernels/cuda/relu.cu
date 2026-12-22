@@ -105,14 +105,14 @@ __global__ void ReLUForwardVec128Kernel(const T *__restrict__ input,
     Vec128Traits<T>::Load(input, idx, v);
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
-      v[i] = v[i] > 0.0f ? v[i] : 0.0f;
+      v[i] = !(v[i] <= 0.0f) ? v[i] : 0.0f;
     }
     Vec128Traits<T>::Store(output, idx, v);
   }
   const size_t tail = vec_n * kVec + idx;
   if (idx < static_cast<size_t>(kVec) && tail < numel) {
     const float x = common::cuda::Cast<float>(input[tail]);
-    output[tail] = common::cuda::Cast<T>(x > 0.0f ? x : 0.0f);
+    output[tail] = common::cuda::Cast<T>(!(x <= 0.0f) ? x : 0.0f);
   }
 }
 
@@ -131,7 +131,7 @@ __global__ void ReLUBackwardVec128Kernel(const T *__restrict__ saved,
     Vec128Traits<T>::Load(grad_output, idx, dy);
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
-      dy[i] = v[i] > 0.0f ? dy[i] : 0.0f;
+      dy[i] = !(v[i] <= 0.0f) ? dy[i] : 0.0f;
     }
     Vec128Traits<T>::Store(grad_input, idx, dy);
   }
@@ -139,7 +139,7 @@ __global__ void ReLUBackwardVec128Kernel(const T *__restrict__ saved,
   if (idx < static_cast<size_t>(kVec) && tail < numel) {
     const float x = common::cuda::Cast<float>(saved[tail]);
     const float dy = common::cuda::Cast<float>(grad_output[tail]);
-    grad_input[tail] = common::cuda::Cast<T>(x > 0.0f ? dy : 0.0f);
+    grad_input[tail] = common::cuda::Cast<T>(!(x <= 0.0f) ? dy : 0.0f);
   }
 }
 
@@ -181,7 +181,7 @@ __global__ void ReLU6BackwardVec128Kernel(const T *__restrict__ saved,
     Vec128Traits<T>::Load(grad_output, idx, dy);
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
-      dy[i] = (v[i] > 0.0f && v[i] < 6.0f) ? dy[i] : 0.0f;
+      dy[i] = (v[i] <= 0.0f || v[i] >= 6.0f) ? 0.0f : dy[i];
     }
     Vec128Traits<T>::Store(grad_input, idx, dy);
   }
@@ -190,7 +190,7 @@ __global__ void ReLU6BackwardVec128Kernel(const T *__restrict__ saved,
     const float x = common::cuda::Cast<float>(saved[tail]);
     const float dy = common::cuda::Cast<float>(grad_output[tail]);
     grad_input[tail] =
-        common::cuda::Cast<T>((x > 0.0f && x < 6.0f) ? dy : 0.0f);
+        common::cuda::Cast<T>((x <= 0.0f || x >= 6.0f) ? 0.0f : dy);
   }
 }
 
@@ -200,7 +200,7 @@ __global__ void ReLUForwardKernel(const T *__restrict__ input,
   const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < numel) {
     const float x = common::cuda::Cast<float>(input[idx]);
-    output[idx] = common::cuda::Cast<T>(x > 0.0f ? x : 0.0f);
+    output[idx] = common::cuda::Cast<T>(!(x <= 0.0f) ? x : 0.0f);
   }
 }
 
@@ -212,7 +212,7 @@ __global__ void ReLUBackwardKernel(const T *__restrict__ saved,
   if (idx < numel) {
     const float x = common::cuda::Cast<float>(saved[idx]);
     const float dy = common::cuda::Cast<float>(grad_output[idx]);
-    grad_input[idx] = common::cuda::Cast<T>(x > 0.0f ? dy : 0.0f);
+    grad_input[idx] = common::cuda::Cast<T>(!(x <= 0.0f) ? dy : 0.0f);
   }
 }
 
@@ -235,7 +235,8 @@ __global__ void ReLU6BackwardKernel(const T *__restrict__ saved,
   if (idx < numel) {
     const float x = common::cuda::Cast<float>(saved[idx]);
     const float dy = common::cuda::Cast<float>(grad_output[idx]);
-    grad_input[idx] = common::cuda::Cast<T>((x > 0.0f && x < 6.0f) ? dy : 0.0f);
+    grad_input[idx] =
+        common::cuda::Cast<T>((x <= 0.0f || x >= 6.0f) ? 0.0f : dy);
   }
 }
 

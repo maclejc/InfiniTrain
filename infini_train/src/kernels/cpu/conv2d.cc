@@ -106,6 +106,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input_arg,
   CHECK_GT(dilation[1], 0);
 
   const int64_t N = in_dims[0];
+  CHECK_GE(N, 0);
   const int64_t C_in = in_dims[1];
   const int64_t H = in_dims[2];
   const int64_t W = in_dims[3];
@@ -151,6 +152,9 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input_arg,
                ? out
                : std::make_shared<Tensor>(out->To(orig_dtype));
   };
+  if (output->NumElements() == 0) {
+    return wrap_out(output);
+  }
 
   if (groups == C_in) {
     // Specialized depthwise convolution path (supports channel multiplier >= 1)
@@ -259,6 +263,7 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input_arg,
   const auto &w_dims = weight->Dims();
   const auto &dy_dims = grad_output->Dims();
   const int64_t N = in_dims[0];
+  CHECK_GE(N, 0);
   const int64_t C_in = in_dims[1];
   const int64_t H = in_dims[2];
   const int64_t W = in_dims[3];
@@ -286,13 +291,9 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input_arg,
       has_bias ? std::make_shared<Tensor>(std::vector<int64_t>{C_out},
                                           DataType::kFLOAT32)
                : nullptr;
-  grad_weight->Fill(0.0f);
-
-  const float *x_ptr = static_cast<const float *>(input->DataPtr());
-  const float *w_ptr = static_cast<const float *>(weight->DataPtr());
-  const float *dy_ptr = static_cast<const float *>(grad_output->DataPtr());
-  float *dx_ptr = static_cast<float *>(grad_input->DataPtr());
-  float *dw_ptr = static_cast<float *>(grad_weight->DataPtr());
+  if (grad_weight->NumElements() > 0) {
+    grad_weight->Fill(0.0f);
+  }
 
   auto wrap_grads = [orig_in_dtype, orig_w_dtype](std::shared_ptr<Tensor> dx,
                                                   std::shared_ptr<Tensor> dw,
@@ -310,6 +311,19 @@ Conv2dBackward(const std::shared_ptr<Tensor> &input_arg,
     }
     return {dx, dw, db};
   };
+
+  if (N == 0 || grad_output->NumElements() == 0) {
+    if (grad_bias && grad_bias->NumElements() > 0) {
+      grad_bias->Fill(0.0f);
+    }
+    return wrap_grads(grad_input, grad_weight, grad_bias);
+  }
+
+  const float *x_ptr = static_cast<const float *>(input->DataPtr());
+  const float *w_ptr = static_cast<const float *>(weight->DataPtr());
+  const float *dy_ptr = static_cast<const float *>(grad_output->DataPtr());
+  float *dx_ptr = static_cast<float *>(grad_input->DataPtr());
+  float *dw_ptr = static_cast<float *>(grad_weight->DataPtr());
 
   if (has_bias) {
     float *db_ptr = static_cast<float *>(grad_bias->DataPtr());

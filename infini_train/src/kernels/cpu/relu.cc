@@ -28,7 +28,7 @@ std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
 #pragma omp parallel for if (numel >= 4096)
         for (int64_t i = 0; i < numel; ++i) {
           const float x = common::cpu::Cast<float>(in_ptr[i]);
-          out_ptr[i] = common::cpu::Cast<T>(x > 0.0f ? x : 0.0f);
+          out_ptr[i] = common::cpu::Cast<T>(!(x <= 0.0f) ? x : 0.0f);
         }
       },
       "CPU ReLUForward");
@@ -52,7 +52,7 @@ std::shared_ptr<Tensor> ReLUBackward(
         for (int64_t i = 0; i < numel; ++i) {
           const float x = common::cpu::Cast<float>(in_ptr[i]);
           const float dy = common::cpu::Cast<float>(dy_ptr[i]);
-          dx_ptr[i] = common::cpu::Cast<T>(x > 0.0f ? dy : 0.0f);
+          dx_ptr[i] = common::cpu::Cast<T>(!(x <= 0.0f) ? dy : 0.0f);
         }
       },
       "CPU ReLUBackward");
@@ -97,7 +97,8 @@ std::shared_ptr<Tensor> ReLU6Backward(
         for (int64_t i = 0; i < numel; ++i) {
           const float x = common::cpu::Cast<float>(in_ptr[i]);
           const float dy = common::cpu::Cast<float>(dy_ptr[i]);
-          dx_ptr[i] = common::cpu::Cast<T>((x > 0.0f && x < 6.0f) ? dy : 0.0f);
+          dx_ptr[i] =
+              common::cpu::Cast<T>((x <= 0.0f || x >= 6.0f) ? 0.0f : dy);
         }
       },
       "CPU ReLU6Backward");

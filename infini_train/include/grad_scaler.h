@@ -44,6 +44,7 @@ class GradScaler {
   bool enabled_ = true;
   bool unscaled_ = false;
   bool found_inf_ = false;
+  mutable std::shared_ptr<Tensor> cached_found_inf_flag_;
 };
 
 }  // namespace infini_train

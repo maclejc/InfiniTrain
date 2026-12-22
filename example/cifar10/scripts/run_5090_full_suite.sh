@@ -88,7 +88,7 @@ PROF_BIN="${REPO_ROOT}/build/cuda_prof/cifar10"
 
 echo "=== Phase B: CTest & Full PyTorch Alignment ==="
 ctest --test-dir build/cpu -j 8 --timeout 120 --output-on-failure | tee "${OUT_DIR}/ctest_cpu.log"
-ctest --test-dir build/cuda -j 1 --timeout 120 --output-on-failure | tee "${OUT_DIR}/ctest_cuda.log" || true
+ctest --test-dir build/cuda -j 1 --timeout 120 --output-on-failure | tee "${OUT_DIR}/ctest_cuda.log"
 ./build/cpu/tests/vision/test_vision_cpu | tee "${OUT_DIR}/test_vision_cpu.log"
 ./build/cuda/tests/vision/test_vision_cuda | tee "${OUT_DIR}/test_vision_cuda.log"
 ./build/cuda/tests/checkpoint/test_checkpoint_cuda | tee "${OUT_DIR}/test_checkpoint_cuda.log"
@@ -239,10 +239,13 @@ if [ "${NUM_GPUS}" -ge 2 ]; then
     done
   done
 
-  "${CUDA_BIN}" --model=resnet18 --device=cuda --dtype=float32 \
-    --nthread_per_process=2 --batch_size=128 --epochs=1 --max_steps=5 \
-    --verify_shards=true --config_path="${CFG}" --data_dir="${DATA_DIR}" \
-    2>&1 | tee "${OUT_DIR}/ddp_verify_shards.log"
+  : > "${OUT_DIR}/ddp_verify_shards.log"
+  for model in resnet18 mobilenet_v2; do
+    "${CUDA_BIN}" --model="${model}" --device=cuda --dtype=float32 \
+      --nthread_per_process=2 --batch_size=128 --epochs=1 --max_steps=5 \
+      --verify_shards=true --config_path="${CFG}" --data_dir="${DATA_DIR}" \
+      2>&1 | tee -a "${OUT_DIR}/ddp_verify_shards.log"
+  done
 else
   echo "Skipping Phase F (fewer than 2 GPUs detected)."
 fi

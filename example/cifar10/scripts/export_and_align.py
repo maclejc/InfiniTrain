@@ -1483,8 +1483,16 @@ def train_pytorch_cifar10(
             torch.cuda.reset_peak_memory_stats()
             torch.cuda.synchronize()
         t_ep0 = time.perf_counter()
+        loss_acc = (
+            torch.zeros((), dtype=torch.float32, device=device)
+            if device == "cuda"
+            else None
+        )
         loss_sum = 0.0
         samples = 0
+        row_offsets = np.arange(32)[None, :, None]
+        col_offsets = np.arange(32)[None, None, :]
+        batch_arange = np.arange(batch_size)[:, None, None]
 
         for b in range(num_batches):
             idx = perm[b * batch_size : (b + 1) * batch_size]
@@ -1493,23 +1501,28 @@ def train_pytorch_cifar10(
                 padded = np.pad(
                     batch_u8, ((0, 0), (0, 0), (4, 4), (4, 4)), mode="constant"
                 )
-                tops = rng.integers(0, 9, size=batch_size)
-                lefts = rng.integers(0, 9, size=batch_size)
+                tops = rng.integers(0, 9, size=batch_size)[:, None, None]
+                lefts = rng.integers(0, 9, size=batch_size)[:, None, None]
                 flips = rng.random(size=batch_size) < 0.5
-                aug = np.empty_like(batch_u8)
-                for i in range(batch_size):
-                    patch = padded[
-                        i, :, tops[i] : tops[i] + 32, lefts[i] : lefts[i] + 32
-                    ]
-                    if flips[i]:
-                        patch = patch[:, :, ::-1]
-                    aug[i] = patch
+                h_idx = tops + row_offsets
+                w_idx = lefts + col_offsets
+                aug = np.transpose(
+                    padded[batch_arange, :, h_idx, w_idx], (0, 3, 1, 2)
+                ).copy()
+                if flips.any():
+                    aug[flips] = aug[flips, :, :, ::-1]
                 batch_f = (aug - mean) / std
             else:
                 batch_f = (batch_u8 - mean) / std
 
-            xb = torch.from_numpy(batch_f).to(device, non_blocking=True)
-            yb = torch.from_numpy(train_lbls[idx]).to(device, non_blocking=True)
+            xb = torch.from_numpy(batch_f)
+            yb = torch.from_numpy(train_lbls[idx])
+            if device == "cuda":
+                xb = xb.pin_memory().to(device, non_blocking=True)
+                yb = yb.pin_memory().to(device, non_blocking=True)
+            else:
+                xb = xb.to(device)
+                yb = yb.to(device)
 
             opt.zero_grad()
             if use_amp:
@@ -1523,12 +1536,16 @@ def train_pytorch_cifar10(
                 loss.backward()
                 opt.step()
 
-            loss_sum += float(loss.item()) * batch_size
+            if loss_acc is not None:
+                loss_acc += loss.detach().float() * batch_size
+            else:
+                loss_sum += float(loss.item()) * batch_size
             samples += batch_size
 
         scheduler.step()
         if device == "cuda":
             torch.cuda.synchronize()
+            loss_sum = float(loss_acc.item())
         ep_secs = time.perf_counter() - t_ep0
         peak_mb = (
             torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)

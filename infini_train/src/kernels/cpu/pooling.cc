@@ -1,4 +1,5 @@
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -39,6 +40,7 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
   CHECK_EQ(dims.size(), 4) << "MaxPool2d expects 4D NCHW tensor";
 
   const int64_t N = dims[0];
+  CHECK_GE(N, 0);
   const int64_t C = dims[1];
   const int64_t H = dims[2];
   const int64_t W = dims[3];
@@ -98,7 +100,8 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
                   for (int64_t iw = w0; iw < w1; ++iw) {
                     const float v =
                         common::cpu::Cast<float>(in_nc[ih * W + iw]);
-                    if (v > max_val || max_idx == -1) {
+                    if (v > max_val || max_idx == -1 ||
+                        (std::isnan(v) && !std::isnan(max_val))) {
                       max_val = v;
                       max_idx = ih * W + iw;
                     }
@@ -166,6 +169,7 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4) << "AdaptiveAvgPool2d expects 4D NCHW tensor";
   const int64_t N = dims[0];
+  CHECK_GE(N, 0);
   const int64_t C = dims[1];
   const int64_t H = dims[2];
   const int64_t W = dims[3];
