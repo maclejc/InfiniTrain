@@ -184,20 +184,44 @@ def summarize_benchmarks(results_dir: str) -> list[str]:
         lines.append("")
         return lines
 
-    lines.append(
+    it_1gpu_map = {
+        (r["model"], r["dtype"], r["bs"], r["img"], r["mode"]): r
+        for r in it_rows
+        if r["dp"] == 1
+    }
+    has_autotune = any("cudnn_autotune_imgs_per_sec" in r for r in pt_rows)
+
+    header = (
         "| Model | Dtype | Img | DP | Per-Rank BS | Mode | Step (ms) | "
-        "Throughput (img/s) | Peak Used (MB) | PyTorch (img/s) | Speed IT/PT | "
-        "PT Peak (MB) | Mem IT/PT |"
+        "Throughput (img/s) | Peak Used (MB) | PyTorch (img/s) | Speed IT/PT / Scaling | "
     )
-    lines.append("|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|")
+    sep = "|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|"
+    if has_autotune:
+        header += "PT Autotune (img/s) | IT/PT(AT) | "
+        sep += "---:|---:|"
+    header += "PT Peak (MB) | Mem IT/PT |"
+    sep += "---:|---:|"
+    lines.append(header)
+    lines.append(sep)
     for r in all_rows:
         pt = pt_map.get((r["model"], r["dtype"], r["bs"], r["img"]))
-        pt_ips = f"{pt['imgs_per_sec']:.1f}" if pt else "-"
-        ratio = (
-            f"{r['imgs_per_sec'] / pt['imgs_per_sec']:.2f}x"
-            if pt and pt["imgs_per_sec"] > 0
-            else "-"
-        )
+        if r["dp"] > 1:
+            pt_ips = f"{pt['imgs_per_sec']:.1f} (1-GPU ref)" if pt else "-"
+            it1 = it_1gpu_map.get(
+                (r["model"], r["dtype"], r["bs"], r["img"], r["mode"])
+            )
+            ratio = (
+                f"Weak {r['imgs_per_sec'] / it1['imgs_per_sec']:.2f}x (vs 1-GPU IT)"
+                if it1 and it1["imgs_per_sec"] > 0
+                else "-"
+            )
+        else:
+            pt_ips = f"{pt['imgs_per_sec']:.1f}" if pt else "-"
+            ratio = (
+                f"{r['imgs_per_sec'] / pt['imgs_per_sec']:.2f}x"
+                if pt and pt["imgs_per_sec"] > 0
+                else "-"
+            )
         pt_mem = (
             f"{pt['peak_mem_mb']:.1f}" if pt and pt.get("peak_mem_mb", 0) > 0 else "-"
         )
@@ -206,11 +230,28 @@ def summarize_benchmarks(results_dir: str) -> list[str]:
             if pt and pt.get("peak_mem_mb", 0) > 0
             else "-"
         )
-        lines.append(
+        row_str = (
             f"| {r['model']} | {r['dtype']} | {r['img']} | {r['dp']} | {r['bs']} | "
             f"{r['mode']} | {r['avg_step_ms']:.3f} | {r['imgs_per_sec']:.1f} | "
-            f"{r['peak_used_mb']} | {pt_ips} | {ratio} | {pt_mem} | {mem_ratio} |"
+            f"{r['peak_used_mb']} | {pt_ips} | {ratio} | "
         )
+        if has_autotune:
+            if pt and "cudnn_autotune_imgs_per_sec" in pt:
+                at_ips = pt["cudnn_autotune_imgs_per_sec"]
+                at_ips_str = (
+                    f"{at_ips:.1f} (1-GPU ref)" if r["dp"] > 1 else f"{at_ips:.1f}"
+                )
+                at_ratio = (
+                    f"{r['imgs_per_sec'] / at_ips:.2f}x"
+                    if r["dp"] == 1 and at_ips > 0
+                    else "-"
+                )
+            else:
+                at_ips_str = "-"
+                at_ratio = "-"
+            row_str += f"{at_ips_str} | {at_ratio} | "
+        row_str += f"{pt_mem} | {mem_ratio} |"
+        lines.append(row_str)
     lines.append("")
 
     wf_rows = parse_benchmark_lines(os.path.join(results_dir, "waterfall_ablation.log"))

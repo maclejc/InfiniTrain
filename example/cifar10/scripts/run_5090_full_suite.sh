@@ -99,10 +99,10 @@ python3 example/cifar10/scripts/export_and_align.py \
 
 echo "=== Phase C: PyTorch & InfiniTrain Benchmarks (32x32 and 224x224) ==="
 python3 example/cifar10/scripts/export_and_align.py \
-  --config "${CFG}" --benchmark --bench_steps=30 \
+  --config "${CFG}" --benchmark --compare_cudnn_benchmark --bench_steps=30 \
   --out_json "${OUT_DIR}/pt_bench_32.json" | tee "${OUT_DIR}/pt_bench_32.log"
 python3 example/cifar10/scripts/export_and_align.py \
-  --config "${CFG}" --benchmark --bench_steps=20 --image_size=224 --cifar_stem=0 \
+  --config "${CFG}" --benchmark --compare_cudnn_benchmark --bench_steps=20 --image_size=224 --cifar_stem=0 \
   --bench_batch_sizes 32 64 \
   --out_json "${OUT_DIR}/pt_bench_224.json" | tee "${OUT_DIR}/pt_bench_224.log"
 
@@ -306,6 +306,7 @@ for model in resnet18 mobilenet_v2; do
       --config "${CFG}" --data_dir "${DATA_DIR}" --train_pytorch \
       --model="${model}" --dtype="${dt}" --epochs="${EPOCHS}" \
       --batch_size=128 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 --seed=42 \
+      --num_workers=4 \
       --out_json "${OUT_DIR}/pt_train_${model}_${dt}.json" \
       2>&1 | tee "${OUT_DIR}/pt_train_${model}_${dt}.log"
   done

@@ -1,5 +1,7 @@
 #include "infini_train/include/grad_scaler.h"
 
+#include <stddef.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <memory>
@@ -99,25 +101,12 @@ void GradScaler::Unscale(Optimizer &optimizer,
     return;
   }
   const float inv_scale = 1.0f / scale_;
-  std::shared_ptr<Tensor> found_inf_flag;
-  Device flag_device;
   std::unordered_set<const Tensor *> visited_grads;
+  std::vector<std::pair<Device, std::vector<std::shared_ptr<Tensor>>>>
+      device_groups;
 
-  auto flush_flag = [&]() {
-    if (!found_inf_flag) {
-      return;
-    }
-    if (pg != nullptr) {
-      nn::parallel::comm::AllReduce(found_inf_flag,
-                                    nn::parallel::comm::ReduceOpType::kMax, pg);
-    }
-    Tensor cpu_flag = found_inf_flag->To(Device());
-    if (*static_cast<const int32_t *>(cpu_flag.DataPtr()) != 0) {
-      found_inf_ = true;
-    }
-  };
-
-  for (const auto &[_, param] : optimizer.NamedParameters()) {
+  const auto &params = optimizer.params();
+  for (const auto &param : params) {
     auto grad = param->grad();
     if (!grad || grad->NumElements() == 0) {
       continue;
@@ -125,38 +114,102 @@ void GradScaler::Unscale(Optimizer &optimizer,
     if (!visited_grads.insert(grad.get()).second) {
       continue;
     }
-    if (!found_inf_flag || grad->GetDevice() != flag_device) {
-      flush_flag();
-      flag_device = grad->GetDevice();
-      if (!cached_found_inf_flag_ ||
-          cached_found_inf_flag_->GetDevice() != flag_device) {
-        cached_found_inf_flag_ = std::make_shared<Tensor>(
-            std::vector<int64_t>{1}, DataType::kINT32, flag_device);
+    const Device grad_dev = grad->GetDevice();
+    std::vector<std::shared_ptr<Tensor>> *bucket = nullptr;
+    for (auto &[dev, vec] : device_groups) {
+      if (dev == grad_dev) {
+        bucket = &vec;
+        break;
       }
-      found_inf_flag = cached_found_inf_flag_;
-      found_inf_flag->Fill(0);
     }
-    {
-      core::DeviceGuard guard(flag_device);
-      Dispatcher::Instance().Call<void>(
-          {flag_device.type(), "GradUnscaleAndCheckFinite"}, grad, inv_scale,
-          found_inf_flag);
+    if (bucket == nullptr) {
+      device_groups.emplace_back(grad_dev,
+                                 std::vector<std::shared_ptr<Tensor>>{});
+      bucket = &device_groups.back().second;
     }
+    bucket->push_back(std::move(grad));
   }
 
-  if (found_inf_flag) {
-    flush_flag();
-  } else if (pg != nullptr && !optimizer.NamedParameters().empty()) {
-    const auto fallback_dev =
-        optimizer.NamedParameters().front().second->GetDevice();
+  auto ensure_flag_tensor = [&](const Device &flag_device) {
     if (!cached_found_inf_flag_ ||
-        cached_found_inf_flag_->GetDevice() != fallback_dev) {
+        cached_found_inf_flag_->GetDevice() != flag_device) {
       cached_found_inf_flag_ = std::make_shared<Tensor>(
-          std::vector<int64_t>{1}, DataType::kINT32, fallback_dev);
+          std::vector<int64_t>{1}, DataType::kINT32, flag_device);
     }
-    found_inf_flag = cached_found_inf_flag_;
+    return cached_found_inf_flag_;
+  };
+
+  auto flush_flag = [&](const Device &flag_device,
+                        const std::shared_ptr<Tensor> &found_inf_flag) {
+    if (pg != nullptr) {
+      nn::parallel::comm::AllReduce(found_inf_flag,
+                                    nn::parallel::comm::ReduceOpType::kMax, pg);
+    }
+    if (flag_device.type() == Device::DeviceType::kCPU) {
+      if (*static_cast<const int32_t *>(found_inf_flag->DataPtr()) != 0) {
+        found_inf_ = true;
+      }
+      return;
+    }
+    auto *impl = core::GetDeviceGuardImpl(flag_device.type());
+    if (!cached_host_inf_flag_ ||
+        cached_host_inf_device_.type() != flag_device.type()) {
+      void *raw_ptr = nullptr;
+      impl->MallocHost(&raw_ptr, sizeof(int32_t));
+      cached_host_inf_flag_ = std::shared_ptr<int32_t>(
+          static_cast<int32_t *>(raw_ptr), [impl](int32_t *p) {
+            if (p != nullptr) {
+              impl->FreeHost(p);
+            }
+          });
+      cached_host_inf_device_ = flag_device;
+    }
+    core::DeviceGuard guard(flag_device);
+    auto *stream = impl->GetStream(flag_device);
+    impl->MemcpyAsync(cached_host_inf_flag_.get(), found_inf_flag->DataPtr(),
+                      sizeof(int32_t), core::MemcpyKind::kD2H, stream);
+    impl->SynchronizeStream(stream);
+    if (*cached_host_inf_flag_ != 0) {
+      found_inf_ = true;
+    }
+  };
+
+  for (auto &[flag_device, grads_on_dev] : device_groups) {
+    auto found_inf_flag = ensure_flag_tensor(flag_device);
+    std::vector<std::pair<DataType, std::vector<std::shared_ptr<Tensor>>>>
+        dtype_groups;
+    for (auto &grad : grads_on_dev) {
+      const DataType dt = grad->Dtype();
+      std::vector<std::shared_ptr<Tensor>> *dtype_bucket = nullptr;
+      for (auto &[bucket_dt, vec] : dtype_groups) {
+        if (bucket_dt == dt) {
+          dtype_bucket = &vec;
+          break;
+        }
+      }
+      if (dtype_bucket == nullptr) {
+        dtype_groups.emplace_back(dt, std::vector<std::shared_ptr<Tensor>>{});
+        dtype_bucket = &dtype_groups.back().second;
+      }
+      dtype_bucket->push_back(std::move(grad));
+    }
+
+    for (size_t sub_idx = 0; sub_idx < dtype_groups.size(); ++sub_idx) {
+      const bool zero_flag = (sub_idx == 0);
+      core::DeviceGuard guard(flag_device);
+      Dispatcher::Instance().Call<void>(
+          {flag_device.type(), "GradUnscaleAndCheckFiniteMulti"},
+          &dtype_groups[sub_idx].second, inv_scale, found_inf_flag.get(),
+          zero_flag);
+    }
+    flush_flag(flag_device, found_inf_flag);
+  }
+
+  if (device_groups.empty() && pg != nullptr && !params.empty()) {
+    const auto fallback_dev = params.front()->GetDevice();
+    auto found_inf_flag = ensure_flag_tensor(fallback_dev);
     found_inf_flag->Fill(0);
-    flush_flag();
+    flush_flag(fallback_dev, found_inf_flag);
   }
   unscaled_ = true;
 }

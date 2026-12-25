@@ -38,6 +38,8 @@ class Optimizer {
 
   NamedParameterList NamedParameters() const;
 
+  const std::vector<std::shared_ptr<Tensor>> &params() const;
+
   virtual void LoadStateDict(
       const std::unordered_map<std::string, std::shared_ptr<Tensor>>
           &state_dict) {}

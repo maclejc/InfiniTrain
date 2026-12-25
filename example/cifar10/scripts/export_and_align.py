@@ -1341,6 +1341,141 @@ def align_models(
     return results
 
 
+def _identity_collate(batch):
+    return batch
+
+
+class CIFAR10BatchDataset(torch.utils.data.Dataset):
+    """Vectorized CIFAR-10 dataset compatible with DataLoader __getitems__."""
+
+    def __init__(
+        self,
+        images: np.ndarray,
+        labels: np.ndarray,
+        augment: bool,
+        mean: np.ndarray,
+        std: np.ndarray,
+        seed: int = 42,
+    ) -> None:
+        self.images = images
+        self.labels = labels
+        self.augment = augment
+        self.mean = mean
+        self.std = std
+        self.seed = seed
+        self._rng = None
+        self._row_offsets = np.arange(32)[None, :, None]
+        self._col_offsets = np.arange(32)[None, None, :]
+
+    def _get_rng(self) -> np.random.Generator:
+        if self._rng is None:
+            info = torch.utils.data.get_worker_info()
+            if info is not None:
+                self._rng = np.random.default_rng(int(info.seed) & 0xFFFFFFFF)
+            else:
+                self._rng = np.random.default_rng(self.seed)
+        return self._rng
+
+    def __len__(self) -> int:
+        return int(self.images.shape[0])
+
+    def _build_batch(self, indices: List[int]) -> Tuple[torch.Tensor, torch.Tensor]:
+        idx = np.asarray(indices, dtype=np.int64)
+        bs = idx.shape[0]
+        batch_u8 = self.images[idx].astype(np.float32) / 255.0
+        if self.augment:
+            rng = self._get_rng()
+            padded = np.pad(batch_u8, ((0, 0), (0, 0), (4, 4), (4, 4)), mode="constant")
+            tops = rng.integers(0, 9, size=bs)[:, None, None]
+            lefts = rng.integers(0, 9, size=bs)[:, None, None]
+            flips = rng.random(size=bs) < 0.5
+            h_idx = tops + self._row_offsets
+            w_idx = lefts + self._col_offsets
+            batch_arange = np.arange(bs)[:, None, None]
+            aug = np.transpose(
+                padded[batch_arange, :, h_idx, w_idx], (0, 3, 1, 2)
+            ).copy()
+            if flips.any():
+                aug[flips] = aug[flips, :, :, ::-1]
+            batch_f = (aug - self.mean) / self.std
+        else:
+            batch_f = (batch_u8 - self.mean) / self.std
+        return (
+            torch.from_numpy(np.ascontiguousarray(batch_f)),
+            torch.from_numpy(self.labels[idx].copy()),
+        )
+
+    def __getitems__(self, indices: List[int]) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self._build_batch(indices)
+
+    def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self._build_batch([index])
+
+
+def _seed_worker(worker_id: int) -> None:
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+
+
+def _run_single_pt_bench(
+    model_name: str,
+    config_path: str,
+    device: str,
+    bs: int,
+    dt_name: str,
+    steps: int,
+    image_size: int,
+    cifar_stem_override: int,
+    cudnn_benchmark: bool,
+) -> Tuple[float, float, float]:
+    prev_cudnn_bench = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.benchmark = bool(cudnn_benchmark and device == "cuda")
+    try:
+        m = build_model(model_name, config_path, cifar_stem_override).to(device)
+        m.train(True)
+        opt = torch.optim.SGD(m.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4)
+        scaler = torch.amp.GradScaler(
+            "cuda", enabled=(device == "cuda" and dt_name == "float16")
+        )
+        pt_amp = torch.bfloat16 if dt_name == "bfloat16" else torch.float16
+        x = torch.randn(bs, 3, image_size, image_size, device=device)
+        t = torch.randint(0, 10, (bs,), device=device, dtype=torch.int64)
+        if device == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        t0 = 0.0
+        for s in range(3 + steps):
+            if s == 3:
+                if device == "cuda":
+                    torch.cuda.synchronize()
+                    torch.cuda.reset_peak_memory_stats()
+                t0 = time.perf_counter()
+            opt.zero_grad(set_to_none=True)
+            if dt_name != "float32":
+                with torch.amp.autocast("cuda", dtype=pt_amp):
+                    loss = nn.functional.cross_entropy(m(x), t)
+                scaler.scale(loss).backward()
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss = nn.functional.cross_entropy(m(x), t)
+                loss.backward()
+                opt.step()
+        if device == "cuda":
+            torch.cuda.synchronize()
+        secs = time.perf_counter() - t0
+        peak_mb = (
+            torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+            if device == "cuda"
+            else 0.0
+        )
+        del m, opt, x, t
+        if device == "cuda":
+            torch.cuda.empty_cache()
+        return (secs * 1000.0) / steps, (steps * bs) / secs, peak_mb
+    finally:
+        torch.backends.cudnn.benchmark = prev_cudnn_bench
+
+
 def benchmark_pytorch(
     config_path: str,
     device: str,
@@ -1348,6 +1483,8 @@ def benchmark_pytorch(
     image_size: int = 32,
     cifar_stem_override: int = -1,
     batch_sizes: List[int] = None,
+    cudnn_benchmark: bool = False,
+    compare_cudnn_benchmark: bool = False,
 ) -> List[dict]:
     if batch_sizes is None:
         batch_sizes = [32, 64, 128, 256]
@@ -1356,58 +1493,44 @@ def benchmark_pytorch(
         dtypes = ["float32", "bfloat16", "float16"] if device == "cuda" else ["float32"]
         bench_configs = [(bs, dt) for dt in dtypes for bs in batch_sizes]
         for bs, dt_name in bench_configs:
-            m = build_model(model_name, config_path, cifar_stem_override).to(device)
-            m.train(True)
-            opt = torch.optim.SGD(
-                m.parameters(), lr=0.1, momentum=0.9, weight_decay=5e-4
+            base_bench = False if compare_cudnn_benchmark else cudnn_benchmark
+            avg_ms, ips, peak_mb = _run_single_pt_bench(
+                model_name,
+                config_path,
+                device,
+                bs,
+                dt_name,
+                steps,
+                image_size,
+                cifar_stem_override,
+                base_bench,
             )
-            scaler = torch.amp.GradScaler(
-                "cuda", enabled=(device == "cuda" and dt_name == "float16")
-            )
-            pt_amp = torch.bfloat16 if dt_name == "bfloat16" else torch.float16
-            x = torch.randn(bs, 3, image_size, image_size, device=device)
-            t = torch.randint(0, 10, (bs,), device=device, dtype=torch.int64)
-            if device == "cuda":
-                torch.cuda.reset_peak_memory_stats()
-            for s in range(3 + steps):
-                if s == 3:
-                    if device == "cuda":
-                        torch.cuda.synchronize()
-                        torch.cuda.reset_peak_memory_stats()
-                    t0 = time.perf_counter()
-                opt.zero_grad()
-                if dt_name != "float32":
-                    with torch.amp.autocast("cuda", dtype=pt_amp):
-                        loss = nn.functional.cross_entropy(m(x), t)
-                    scaler.scale(loss).backward()
-                    scaler.step(opt)
-                    scaler.update()
-                else:
-                    loss = nn.functional.cross_entropy(m(x), t)
-                    loss.backward()
-                    opt.step()
-            if device == "cuda":
-                torch.cuda.synchronize()
-            secs = time.perf_counter() - t0
-            peak_mb = (
-                torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
-                if device == "cuda"
-                else 0.0
-            )
-            rows.append(
-                {
-                    "model": model_name,
-                    "dtype": dt_name,
-                    "batch_size": bs,
-                    "image_size": image_size,
-                    "avg_step_ms": (secs * 1000.0) / steps,
-                    "imgs_per_sec": (steps * bs) / secs,
-                    "peak_mem_mb": peak_mb,
-                }
-            )
-            del m, opt, x, t
-            if device == "cuda":
-                torch.cuda.empty_cache()
+            row = {
+                "model": model_name,
+                "dtype": dt_name,
+                "batch_size": bs,
+                "image_size": image_size,
+                "cudnn_benchmark": base_bench,
+                "avg_step_ms": avg_ms,
+                "imgs_per_sec": ips,
+                "peak_mem_mb": peak_mb,
+            }
+            if compare_cudnn_benchmark and device == "cuda":
+                at_ms, at_ips, at_peak_mb = _run_single_pt_bench(
+                    model_name,
+                    config_path,
+                    device,
+                    bs,
+                    dt_name,
+                    steps,
+                    image_size,
+                    cifar_stem_override,
+                    True,
+                )
+                row["cudnn_autotune_step_ms"] = at_ms
+                row["cudnn_autotune_imgs_per_sec"] = at_ips
+                row["cudnn_autotune_peak_mem_mb"] = at_peak_mb
+            rows.append(row)
     return rows
 
 
@@ -1449,157 +1572,197 @@ def train_pytorch_cifar10(
     weight_decay: float,
     augment: bool,
     seed: int,
+    num_workers: int = 4,
+    cudnn_benchmark: bool = False,
 ) -> dict:
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    rng = np.random.default_rng(seed)
+    prev_cudnn_bench = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.benchmark = bool(cudnn_benchmark and device == "cuda")
+    try:
+        torch.manual_seed(seed)
+        np.random.seed(seed)
 
-    train_imgs, train_lbls, test_imgs, test_lbls = load_cifar10_arrays(data_dir)
-    mean = np.array([0.4914, 0.4822, 0.4465], dtype=np.float32).reshape(1, 3, 1, 1)
-    std = np.array([0.2470, 0.2435, 0.2616], dtype=np.float32).reshape(1, 3, 1, 1)
+        train_imgs, train_lbls, test_imgs, test_lbls = load_cifar10_arrays(data_dir)
+        mean = np.array([0.4914, 0.4822, 0.4465], dtype=np.float32).reshape(1, 3, 1, 1)
+        std = np.array([0.2470, 0.2435, 0.2616], dtype=np.float32).reshape(1, 3, 1, 1)
 
-    model = build_model(model_name, config_path).to(device)
-    opt = torch.optim.SGD(
-        model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay
-    )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
-    use_amp = device == "cuda" and dtype_name != "float32"
-    pt_amp = torch.bfloat16 if dtype_name == "bfloat16" else torch.float16
-    scaler = torch.amp.GradScaler(
-        "cuda", enabled=(device == "cuda" and dtype_name == "float16")
-    )
-
-    test_x_all = torch.from_numpy((test_imgs.astype(np.float32) / 255.0 - mean) / std)
-    test_y_all = torch.from_numpy(test_lbls)
-    num_train = train_imgs.shape[0]
-    num_batches = num_train // batch_size
-
-    history = []
-    t_all0 = time.perf_counter()
-    for epoch in range(epochs):
-        perm = rng.permutation(num_train)
-        model.train(True)
-        if device == "cuda":
-            torch.cuda.reset_peak_memory_stats()
-            torch.cuda.synchronize()
-        t_ep0 = time.perf_counter()
-        loss_acc = (
-            torch.zeros((), dtype=torch.float32, device=device)
-            if device == "cuda"
-            else None
+        model = build_model(model_name, config_path).to(device)
+        opt = torch.optim.SGD(
+            model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay
         )
-        loss_sum = 0.0
-        samples = 0
-        row_offsets = np.arange(32)[None, :, None]
-        col_offsets = np.arange(32)[None, None, :]
-        batch_arange = np.arange(batch_size)[:, None, None]
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+        use_amp = device == "cuda" and dtype_name != "float32"
+        pt_amp = torch.bfloat16 if dtype_name == "bfloat16" else torch.float16
+        scaler = torch.amp.GradScaler(
+            "cuda", enabled=(device == "cuda" and dtype_name == "float16")
+        )
 
-        for b in range(num_batches):
-            idx = perm[b * batch_size : (b + 1) * batch_size]
-            batch_u8 = train_imgs[idx].astype(np.float32) / 255.0
-            if augment:
-                padded = np.pad(
-                    batch_u8, ((0, 0), (0, 0), (4, 4), (4, 4)), mode="constant"
+        train_ds = CIFAR10BatchDataset(
+            train_imgs, train_lbls, augment=augment, mean=mean, std=std, seed=seed
+        )
+        eff_workers = max(0, int(num_workers))
+        dl_gen = torch.Generator()
+        dl_gen.manual_seed(seed)
+        loader = None
+        if eff_workers > 0:
+            try:
+                loader = torch.utils.data.DataLoader(
+                    train_ds,
+                    batch_size=batch_size,
+                    shuffle=True,
+                    generator=dl_gen,
+                    drop_last=True,
+                    num_workers=eff_workers,
+                    pin_memory=(device == "cuda"),
+                    persistent_workers=True,
+                    worker_init_fn=_seed_worker,
+                    collate_fn=_identity_collate,
                 )
-                tops = rng.integers(0, 9, size=batch_size)[:, None, None]
-                lefts = rng.integers(0, 9, size=batch_size)[:, None, None]
-                flips = rng.random(size=batch_size) < 0.5
-                h_idx = tops + row_offsets
-                w_idx = lefts + col_offsets
-                aug = np.transpose(
-                    padded[batch_arange, :, h_idx, w_idx], (0, 3, 1, 2)
-                ).copy()
-                if flips.any():
-                    aug[flips] = aug[flips, :, :, ::-1]
-                batch_f = (aug - mean) / std
-            else:
-                batch_f = (batch_u8 - mean) / std
+                probe_it = iter(loader)
+                del probe_it
+            except (RuntimeError, OSError) as exc:
+                print(
+                    f"[PyTorch] DataLoader num_workers={eff_workers} failed ({exc}); "
+                    "falling back to num_workers=0",
+                    flush=True,
+                )
+                eff_workers = 0
+                loader = None
 
-            xb = torch.from_numpy(batch_f)
-            yb = torch.from_numpy(train_lbls[idx])
-            if device == "cuda":
-                xb = xb.pin_memory().to(device, non_blocking=True)
-                yb = yb.pin_memory().to(device, non_blocking=True)
-            else:
-                xb = xb.to(device)
-                yb = yb.to(device)
+        if loader is None:
+            dl_gen = torch.Generator()
+            dl_gen.manual_seed(seed)
+            loader = torch.utils.data.DataLoader(
+                train_ds,
+                batch_size=batch_size,
+                shuffle=True,
+                generator=dl_gen,
+                drop_last=True,
+                num_workers=0,
+                pin_memory=(device == "cuda"),
+                collate_fn=_identity_collate,
+            )
 
-            opt.zero_grad()
-            if use_amp:
-                with torch.amp.autocast("cuda", dtype=pt_amp):
-                    loss = nn.functional.cross_entropy(model(xb), yb)
-                scaler.scale(loss).backward()
-                scaler.step(opt)
-                scaler.update()
-            else:
-                loss = nn.functional.cross_entropy(model(xb), yb)
-                loss.backward()
-                opt.step()
-
-            if loss_acc is not None:
-                loss_acc += loss.detach().float() * batch_size
-            else:
-                loss_sum += float(loss.item()) * batch_size
-            samples += batch_size
-
-        scheduler.step()
-        if device == "cuda":
-            torch.cuda.synchronize()
-            loss_sum = float(loss_acc.item())
-        ep_secs = time.perf_counter() - t_ep0
-        peak_mb = (
-            torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
-            if device == "cuda"
-            else 0.0
+        test_x_all = torch.from_numpy(
+            (test_imgs.astype(np.float32) / 255.0 - mean) / std
         )
+        test_y_all = torch.from_numpy(test_lbls)
 
-        model.eval()
-        test_loss_sum = 0.0
-        correct = 0
-        with torch.no_grad():
-            for off in range(0, test_x_all.shape[0], batch_size):
-                xt = test_x_all[off : off + batch_size].to(device)
-                yt = test_y_all[off : off + batch_size].to(device)
+        history = []
+        t_all0 = time.perf_counter()
+        for epoch in range(epochs):
+            model.train(True)
+            if device == "cuda":
+                torch.cuda.reset_peak_memory_stats()
+                torch.cuda.synchronize()
+            t_ep0 = time.perf_counter()
+            loss_acc = (
+                torch.zeros((), dtype=torch.float32, device=device)
+                if device == "cuda"
+                else None
+            )
+            loss_sum = 0.0
+            samples = 0
+
+            for xb_cpu, yb_cpu in loader:
+                xb = xb_cpu.to(device, non_blocking=(device == "cuda"))
+                yb = yb_cpu.to(device, non_blocking=(device == "cuda"))
+                bs_cur = int(xb.shape[0])
+
+                opt.zero_grad(set_to_none=True)
                 if use_amp:
                     with torch.amp.autocast("cuda", dtype=pt_amp):
+                        loss = nn.functional.cross_entropy(model(xb), yb)
+                    scaler.scale(loss).backward()
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss = nn.functional.cross_entropy(model(xb), yb)
+                    loss.backward()
+                    opt.step()
+
+                if loss_acc is not None:
+                    loss_acc += loss.detach().float() * bs_cur
+                else:
+                    loss_sum += float(loss.item()) * bs_cur
+                samples += bs_cur
+
+            scheduler.step()
+            if device == "cuda":
+                torch.cuda.synchronize()
+                loss_sum = float(loss_acc.item())
+            ep_secs = time.perf_counter() - t_ep0
+            peak_mb = (
+                torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+                if device == "cuda"
+                else 0.0
+            )
+
+            model.eval()
+            if device == "cuda":
+                test_loss_acc = torch.zeros((), dtype=torch.float64, device=device)
+                correct_acc = torch.zeros((), dtype=torch.int64, device=device)
+            else:
+                test_loss_sum = 0.0
+                correct = 0
+            with torch.no_grad():
+                for off in range(0, test_x_all.shape[0], batch_size):
+                    xt = test_x_all[off : off + batch_size].to(
+                        device, non_blocking=(device == "cuda")
+                    )
+                    yt = test_y_all[off : off + batch_size].to(
+                        device, non_blocking=(device == "cuda")
+                    )
+                    if use_amp:
+                        with torch.amp.autocast("cuda", dtype=pt_amp):
+                            logits = model(xt)
+                            tloss = nn.functional.cross_entropy(logits, yt)
+                    else:
                         logits = model(xt)
                         tloss = nn.functional.cross_entropy(logits, yt)
-                else:
-                    logits = model(xt)
-                    tloss = nn.functional.cross_entropy(logits, yt)
-                test_loss_sum += float(tloss.item()) * xt.shape[0]
-                correct += int((logits.argmax(dim=1) == yt).sum().item())
+                    if device == "cuda":
+                        test_loss_acc += tloss.detach().double() * int(xt.shape[0])
+                        correct_acc += (logits.argmax(dim=1) == yt).sum()
+                    else:
+                        test_loss_sum += float(tloss.item()) * int(xt.shape[0])
+                        correct += int((logits.argmax(dim=1) == yt).sum().item())
+            if device == "cuda":
+                test_loss_sum = float(test_loss_acc.item())
+                correct = int(correct_acc.item())
 
-        row = {
-            "epoch": epoch + 1,
-            "lr": float(scheduler.get_last_lr()[0]),
-            "train_loss": loss_sum / samples,
-            "test_loss": test_loss_sum / test_x_all.shape[0],
-            "test_acc": 100.0 * correct / test_x_all.shape[0],
-            "epoch_time_s": ep_secs,
-            "imgs_per_sec": samples / max(ep_secs, 1e-6),
-            "peak_mem_mb": peak_mb,
+            row = {
+                "epoch": epoch + 1,
+                "lr": float(scheduler.get_last_lr()[0]),
+                "train_loss": loss_sum / max(samples, 1),
+                "test_loss": test_loss_sum / test_x_all.shape[0],
+                "test_acc": 100.0 * correct / test_x_all.shape[0],
+                "epoch_time_s": ep_secs,
+                "imgs_per_sec": samples / max(ep_secs, 1e-6),
+                "peak_mem_mb": peak_mb,
+            }
+            history.append(row)
+            print(
+                f"[PyTorch Epoch {row['epoch']:2d}/{epochs}] lr={row['lr']:.5f} | "
+                f"train_loss={row['train_loss']:.4f} | test_loss={row['test_loss']:.4f} | "
+                f"test_acc={row['test_acc']:.2f}% | throughput={row['imgs_per_sec']:.1f} imgs/s",
+                flush=True,
+            )
+        total_time_s = time.perf_counter() - t_all0
+        return {
+            "model": model_name,
+            "dtype": dtype_name,
+            "seed": seed,
+            "epochs": epochs,
+            "num_workers": eff_workers,
+            "cudnn_benchmark": bool(cudnn_benchmark and device == "cuda"),
+            "total_time_s": total_time_s,
+            "final_test_acc": history[-1]["test_acc"] if history else 0.0,
+            "best_test_acc": max((r["test_acc"] for r in history), default=0.0),
+            "peak_mem_mb": max((r["peak_mem_mb"] for r in history), default=0.0),
+            "history": history,
+            "final": history[-1] if history else {},
         }
-        history.append(row)
-        print(
-            f"[PyTorch Epoch {row['epoch']:2d}/{epochs}] lr={row['lr']:.5f} | "
-            f"train_loss={row['train_loss']:.4f} | test_loss={row['test_loss']:.4f} | "
-            f"test_acc={row['test_acc']:.2f}% | throughput={row['imgs_per_sec']:.1f} imgs/s",
-            flush=True,
-        )
-    total_time_s = time.perf_counter() - t_all0
-    return {
-        "model": model_name,
-        "dtype": dtype_name,
-        "seed": seed,
-        "epochs": epochs,
-        "total_time_s": total_time_s,
-        "final_test_acc": history[-1]["test_acc"] if history else 0.0,
-        "best_test_acc": max((r["test_acc"] for r in history), default=0.0),
-        "peak_mem_mb": max((r["peak_mem_mb"] for r in history), default=0.0),
-        "history": history,
-        "final": history[-1] if history else {},
-    }
+    finally:
+        torch.backends.cudnn.benchmark = prev_cudnn_bench
 
 
 def main() -> None:
@@ -1652,6 +1815,9 @@ def main() -> None:
     parser.add_argument("--image_size", type=int, default=32)
     parser.add_argument("--cifar_stem", type=int, default=-1)
     parser.add_argument("--bench_batch_sizes", nargs="+", type=int, default=None)
+    parser.add_argument("--cudnn_benchmark", action="store_true")
+    parser.add_argument("--compare_cudnn_benchmark", action="store_true")
+    parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--out_json", default="")
     args = parser.parse_args()
 
@@ -1707,12 +1873,21 @@ def main() -> None:
             image_size=args.image_size,
             cifar_stem_override=args.cifar_stem,
             batch_sizes=args.bench_batch_sizes,
+            cudnn_benchmark=args.cudnn_benchmark,
+            compare_cudnn_benchmark=args.compare_cudnn_benchmark,
         )
         for row in summary["pytorch_benchmark"]:
+            extra = ""
+            if "cudnn_autotune_imgs_per_sec" in row:
+                extra = (
+                    f" | autotune_step={row['cudnn_autotune_step_ms']:.3f}ms "
+                    f"autotune_imgs/s={row['cudnn_autotune_imgs_per_sec']:.1f} "
+                    f"autotune_peak_mb={row['cudnn_autotune_peak_mem_mb']:.1f}"
+                )
             print(
                 f"[PyTorch {dev}] {row['model']} {row['dtype']} bs={row['batch_size']} "
                 f"img={row['image_size']} step={row['avg_step_ms']:.3f}ms "
-                f"imgs/s={row['imgs_per_sec']:.1f} peak_mb={row['peak_mem_mb']:.1f}"
+                f"imgs/s={row['imgs_per_sec']:.1f} peak_mb={row['peak_mem_mb']:.1f}{extra}"
             )
 
     if args.train_pytorch:
@@ -1730,6 +1905,8 @@ def main() -> None:
             weight_decay=args.weight_decay,
             augment=not args.no_augment,
             seed=args.seed,
+            num_workers=args.num_workers,
+            cudnn_benchmark=args.cudnn_benchmark,
         )
 
     if args.out_json:

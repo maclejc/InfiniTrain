@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <vector>
 
 #include "infini_train/include/common/cpu/common_cpu.h"
 #include "infini_train/include/datatype.h"
@@ -169,6 +170,62 @@ void GradUnscaleAndCheckFinite(const std::shared_ptr<Tensor> &grad,
   }
 }
 
+void GradUnscaleAndCheckFiniteMulti(
+    const std::vector<std::shared_ptr<Tensor>> *grads, float inv_scale,
+    Tensor *found_inf_flag, bool zero_flag) {
+  int32_t *flag_ptr = static_cast<int32_t *>(found_inf_flag->DataPtr());
+  if (zero_flag) {
+    *flag_ptr = 0;
+  }
+  if (grads == nullptr || grads->empty()) {
+    return;
+  }
+  int local_inf = 0;
+  for (const auto &grad : *grads) {
+    const int64_t numel = static_cast<int64_t>(grad->NumElements());
+    if (numel == 0) {
+      continue;
+    }
+    core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+        grad->Dtype(),
+        [&]<typename T>() {
+          T *grad_data = static_cast<T *>(grad->DataPtr());
+#pragma omp parallel for reduction(| : local_inf) if (numel >= 4096)
+          for (int64_t idx = 0; idx < numel; ++idx) {
+            const float v =
+                common::cpu::Cast<float>(grad_data[idx]) * inv_scale;
+            const T casted = common::cpu::Cast<T>(v);
+            grad_data[idx] = casted;
+            if (!std::isfinite(v) ||
+                !std::isfinite(common::cpu::Cast<float>(casted))) {
+              local_inf = 1;
+            }
+          }
+        },
+        "CPU GradUnscaleAndCheckFiniteMulti");
+  }
+  if (local_inf != 0) {
+    *flag_ptr = 1;
+  }
+}
+
+void SGDAccumulateGradMulti(
+    const std::vector<std::shared_ptr<Tensor>> *grads,
+    const std::vector<std::shared_ptr<Tensor>> *params,
+    const std::vector<std::shared_ptr<Tensor>> *velocities, float learning_rate,
+    float momentum, float dampening, float weight_decay, bool nesterov,
+    int64_t t) {
+  if (grads == nullptr || params == nullptr || velocities == nullptr) {
+    return;
+  }
+  const size_t count = grads->size();
+  for (size_t i = 0; i < count; ++i) {
+    SGDAccumulateGrad((*grads)[i], (*params)[i], (*velocities)[i],
+                      learning_rate, momentum, dampening, weight_decay,
+                      nesterov, t);
+  }
+}
+
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -178,6 +235,8 @@ void GradUnscaleAndCheckFinite(const std::shared_ptr<Tensor> &grad,
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGrad)
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGradMulti)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(GradUnscaleAndCheckFinite)
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(GradUnscaleAndCheckFiniteMulti)
 
 #undef REGISTER_CPU_ACCUMULATE_GRAD_KERNEL

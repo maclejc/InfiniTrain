@@ -346,7 +346,7 @@ class AsyncBatchPrefetcher {
 
       auto &slot = slots_[write_slot];
       if (slot.used_once) {
-        impl_->EventSynchronize(slot.compute_done);
+        impl_->EventSynchronize(slot.h2d_done);
       }
 
       const size_t batch_idx =
@@ -355,6 +355,9 @@ class AsyncBatchPrefetcher {
           (batch_idx * ddp_world_size_ + ddp_rank_) * batch_size_;
       dataset_.ReadBatchInto(start_idx, batch_size_, slot.host_x, slot.host_y);
 
+      if (slot.used_once) {
+        impl_->StreamWaitEvent(h2d_stream_, slot.compute_done, 0);
+      }
       impl_->MemcpyAsync(slot.dev_x->DataPtr(), slot.host_x, img_bytes_,
                          core::MemcpyKind::kH2D, h2d_stream_);
       impl_->MemcpyAsync(slot.dev_y->DataPtr(), slot.host_y, lbl_bytes_,
@@ -1214,12 +1217,14 @@ void TrainWorker(const parallel::Rank &rank) {
         loss = criterion.Forward({logits, y})[0];
       }
       scaler.Scale(loss)->Backward();
+      if (slot_idx >= 0) {
+        prefetcher->Release(slot_idx);
+        x.reset();
+        y.reset();
+      }
       parallel::FinalizeModelGrads({model});
       scaler.Step(*optimizer, ddp_pg);
       scaler.Update();
-      if (slot_idx >= 0) {
-        prefetcher->Release(slot_idx);
-      }
     }
     impl->SynchronizeDevice(device);
     const auto t_end = std::chrono::high_resolution_clock::now();
@@ -1266,9 +1271,11 @@ void TrainWorker(const parallel::Rank &rank) {
     auto epoch_loss_acc = ScalarTensor(0.0f, device);
     int64_t epoch_samples = 0;
     int64_t step_in_epoch = 0;
+    AsyncBatchPrefetcher *prefetcher_ptr = nullptr;
 
     auto run_train_batch = [&](const std::shared_ptr<Tensor> &x,
-                               const std::shared_ptr<Tensor> &y, int64_t b) {
+                               const std::shared_ptr<Tensor> &y, int64_t b,
+                               int slot_idx = -1) {
       const auto step_start = std::chrono::high_resolution_clock::now();
       optimizer->ZeroGrad();
       std::shared_ptr<Tensor> loss;
@@ -1281,6 +1288,9 @@ void TrainWorker(const parallel::Rank &rank) {
         loss = criterion.Forward({logits, y})[0];
       }
       scaler.Scale(loss)->Backward();
+      if (slot_idx >= 0 && prefetcher_ptr != nullptr) {
+        prefetcher_ptr->Release(slot_idx);
+      }
       parallel::FinalizeModelGrads({model});
       scaler.Step(*optimizer, ddp_pg);
       scaler.Update();
@@ -1342,12 +1352,14 @@ void TrainWorker(const parallel::Rank &rank) {
           *train_dataset, static_cast<size_t>(FLAGS_batch_size),
           static_cast<size_t>(ddp_rank), static_cast<size_t>(ddp_world_size),
           device, remaining_steps, false);
+      prefetcher_ptr = &prefetcher;
       int slot_idx = -1;
       std::shared_ptr<Tensor> x;
       std::shared_ptr<Tensor> y;
       while (prefetcher.Next(slot_idx, x, y)) {
-        run_train_batch(x, y, FLAGS_batch_size);
-        prefetcher.Release(slot_idx);
+        run_train_batch(x, y, FLAGS_batch_size, slot_idx);
+        x.reset();
+        y.reset();
         if (FLAGS_max_steps > 0 && global_step >= FLAGS_max_steps) {
           break;
         }

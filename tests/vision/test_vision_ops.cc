@@ -1226,4 +1226,136 @@ TEST_P(VisionOpsTest, GradScalerDedupFp16ScaleAndModuleToDevice) {
   }
 }
 
+TEST_P(VisionOpsTest, MultiTensorGradScalerAndSgdParity) {
+  const auto dev = GetDevice();
+  constexpr int kNumParams = 140;  // spans 3 x 64 multi-tensor packs
+  constexpr float kLr = 0.05f;
+  constexpr float kMomentum = 0.9f;
+  constexpr float kWeightDecay = 5e-4f;
+  constexpr float kInitScale = 1024.0f;
+
+  const std::array<int64_t, 6> shapes = {1, 3, 16, 65, 256, 513};
+  std::vector<std::shared_ptr<Tensor>> params;
+  std::vector<std::vector<float>> ref_w;
+  std::vector<std::vector<float>> ref_v;
+  std::vector<std::vector<float>> raw_g;
+  NamedParameterList named_params;
+  params.reserve(kNumParams);
+  ref_w.reserve(kNumParams);
+  ref_v.reserve(kNumParams);
+  raw_g.reserve(kNumParams);
+  named_params.reserve(kNumParams + 1);
+
+  for (int i = 0; i < kNumParams; ++i) {
+    const int64_t len = shapes[static_cast<size_t>(i) % shapes.size()];
+    std::vector<float> w_init(static_cast<size_t>(len));
+    std::vector<float> g_init(static_cast<size_t>(len));
+    for (int64_t j = 0; j < len; ++j) {
+      w_init[static_cast<size_t>(j)] =
+          static_cast<float>(((i * 7 + j * 13) % 23) - 11) * 0.1f;
+      g_init[static_cast<size_t>(j)] =
+          static_cast<float>(((i * 5 + j * 3) % 17) - 8) * 0.05f;
+    }
+    auto p = MakeTensor({len}, w_init, dev, true);
+    params.push_back(p);
+    named_params.emplace_back("p_" + std::to_string(i), p);
+    ref_w.push_back(std::move(w_init));
+    ref_v.emplace_back(static_cast<size_t>(len), 0.0f);
+    raw_g.push_back(std::move(g_init));
+  }
+  // Tie one extra entry to parameter #10 in a separate optimizer to verify
+  // GradScaler::Unscale deduplicates shared gradients across packs.
+  {
+    auto w_tied = MakeTensor({4}, {1.0f, -2.0f, 0.5f, 3.0f}, dev, true);
+    w_tied->set_grad(
+        MakeTensor({4}, {1024.0f, -2048.0f, 512.0f, 3072.0f}, dev, false));
+    optimizers::SGD tied_opt(NamedParameterList{{"t1", w_tied}, {"t2", w_tied}},
+                             kLr);
+    GradScaler tied_scaler(kInitScale, 2.0f, 0.5f, 100, true);
+    tied_scaler.Unscale(tied_opt);
+    test::ExpectTensorNear(w_tied->grad(), {1.0f, -2.0f, 0.5f, 3.0f}, 1e-5f);
+  }
+
+  optimizers::SGD opt(named_params, kLr, kMomentum, 0.0f, kWeightDecay, true);
+  GradScaler scaler(kInitScale, 2.0f, 0.5f, 100, true);
+
+  for (int step = 0; step < 3; ++step) {
+    opt.ZeroGrad();
+    for (int i = 0; i < kNumParams; ++i) {
+      const int64_t len = static_cast<int64_t>(raw_g[i].size());
+      std::vector<float> scaled_g(static_cast<size_t>(len));
+      for (int64_t j = 0; j < len; ++j) {
+        scaled_g[static_cast<size_t>(j)] = raw_g[i][j] * kInitScale;
+      }
+      params[i]->set_grad(MakeTensor({len}, scaled_g, dev, false));
+    }
+    EXPECT_TRUE(scaler.Step(opt));
+    scaler.Update();
+
+    for (int i = 0; i < kNumParams; ++i) {
+      for (size_t j = 0; j < ref_w[i].size(); ++j) {
+        const float g = raw_g[i][j] + kWeightDecay * ref_w[i][j];
+        ref_v[i][j] = (step == 0) ? g : (kMomentum * ref_v[i][j] + g);
+        const float d_p = g + kMomentum * ref_v[i][j];
+        ref_w[i][j] -= kLr * d_p;
+      }
+    }
+  }
+
+  for (int i = 0; i < kNumParams; ++i) {
+    test::ExpectTensorNear(params[i], ref_w[i], 1e-5f);
+  }
+
+  // Step 4: inject Inf into pack #3 (param #135) -> zero mutation anywhere.
+  opt.ZeroGrad();
+  for (int i = 0; i < kNumParams; ++i) {
+    const int64_t len = static_cast<int64_t>(raw_g[i].size());
+    std::vector<float> scaled_g(static_cast<size_t>(len));
+    for (int64_t j = 0; j < len; ++j) {
+      scaled_g[static_cast<size_t>(j)] = raw_g[i][j] * kInitScale;
+    }
+    if (i == 135) {
+      scaled_g[0] = std::numeric_limits<float>::infinity();
+    }
+    params[i]->set_grad(MakeTensor({len}, scaled_g, dev, false));
+  }
+  EXPECT_FALSE(scaler.Step(opt));
+  scaler.Update();
+  EXPECT_FLOAT_EQ(scaler.get_scale(), kInitScale * 0.5f);
+  for (int i = 0; i < kNumParams; ++i) {
+    test::ExpectTensorNear(params[i], ref_w[i], 1e-5f);
+  }
+
+  // Mixed FP32 + BF16 parameter dtypes in a single SGD instance.
+  {
+    auto w_f32 = MakeTensor({5}, {1.0f, -1.0f, 0.5f, 2.0f, -0.5f}, dev, true);
+    w_f32->set_grad(
+        MakeTensor({5}, {0.2f, -0.4f, 0.1f, 0.3f, -0.2f}, dev, false));
+    auto w_bf16 = std::make_shared<Tensor>(
+        MakeTensor({5}, {1.0f, -2.0f, 0.25f, 4.0f, -0.5f}, dev, true)
+            ->To(DataType::kBFLOAT16));
+    w_bf16->set_requires_grad(true);
+    w_bf16->set_grad(std::make_shared<Tensor>(
+        MakeTensor({5}, {0.5f, -1.0f, 0.25f, 1.0f, -0.5f}, dev, false)
+            ->To(DataType::kBFLOAT16)));
+    optimizers::SGD mixed_opt({w_f32, w_bf16}, 0.1f, 0.9f, 0.0f, 5e-4f, false);
+    mixed_opt.Step();
+    test::ExpectTensorNear(w_f32,
+                           {1.0f - 0.1f * (0.2f + 5e-4f * 1.0f),
+                            -1.0f - 0.1f * (-0.4f - 5e-4f * 1.0f),
+                            0.5f - 0.1f * (0.1f + 5e-4f * 0.5f),
+                            2.0f - 0.1f * (0.3f + 5e-4f * 2.0f),
+                            -0.5f - 0.1f * (-0.2f - 5e-4f * 0.5f)},
+                           1e-5f);
+    auto wb_cpu = std::make_shared<Tensor>(w_bf16->To(Device()));
+    auto wb_f32 = wb_cpu->To(DataType::kFLOAT32);
+    const auto *wbp = static_cast<const float *>(wb_f32.DataPtr());
+    EXPECT_NEAR(wbp[0], 0.95f, 2e-2f);
+    EXPECT_NEAR(wbp[1], -1.90f, 2e-2f);
+    EXPECT_NEAR(wbp[2], 0.225f, 2e-2f);
+    EXPECT_NEAR(wbp[3], 3.90f, 2e-2f);
+    EXPECT_NEAR(wbp[4], -0.45f, 2e-2f);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(VisionOpsTest);

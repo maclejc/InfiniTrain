@@ -4,7 +4,9 @@ This directory provides end-to-end convolutional vision model training (`ResNet-
 
 ## 1. Environment & Build
 
-- Tested toolchain: GCC 13.4, CMake 4.x, CUDA Toolkit 12.8, NCCL 2.30, Python 3.12 + PyTorch 2.11+cu128.
+- Tested toolchain:
+  - Target `2 × RTX 5090` Phase 3 acceptance: Ubuntu 24.04, GCC 13.3, CMake 4.5.1, CUDA Toolkit 13.2 (`V13.2.86`, `sm_120`), Driver 620.70.10, NCCL (`nvidia.nccl` cu132), Python 3.14 + PyTorch `2.14.0+cu132`.
+  - Local dev (`RTX 5060 Laptop 8 GB`): WSL2 Linux, GCC 13.4, CMake 4.5.1, CUDA Toolkit 12.8, NCCL 2.30.7, Python 3.12 + PyTorch `2.11+cu128`.
 - Blackwell (`sm_120`, e.g., RTX 5090 / RTX 5060) is included automatically in the root `CMakeLists.txt` default `CMAKE_CUDA_ARCHITECTURES` when CUDA >= 12.8 is detected, and can also be overridden explicitly:
 
 ```bash
@@ -120,6 +122,10 @@ INFINITRAIN_CONV2D_ALGO=winograd     ./build/cuda/cifar10 --model=resnet18 --dev
 # Toggle fused BatchNorm2d + ReLU/ReLU6 kernel (enabled by default: 1)
 INFINITRAIN_FUSE_BN_ACT=0 ./build/cuda/cifar10 --model=mobilenet_v2 --device=cuda --bench_steps=20 --bench_synthetic=true
 
+# PyTorch compute benchmark comparing cudnn.benchmark=False vs True (allow_tf32=False)
+python3 example/cifar10/scripts/export_and_align.py --config example/cifar10/model_config.json \
+  --benchmark --compare_cudnn_benchmark --bench_steps=30
+
 # Pure device compute benchmark (32x32 CIFAR stem vs 224x224 ImageNet stem, pinned async prefetcher enabled by default)
 ./build/cuda/cifar10 --model=resnet18 --device=cuda --bench_steps=20 --bench_synthetic=true --prefetch=true
 ./build/cuda/cifar10 --model=resnet18 --device=cuda --image_size=224 --cifar_stem_override=0 --bench_steps=20 --bench_synthetic=true
@@ -128,12 +134,12 @@ INFINITRAIN_FUSE_BN_ACT=0 ./build/cuda/cifar10 --model=mobilenet_v2 --device=cud
 ./build/cuda_prof/cifar10 --model=mobilenet_v2 --device=cuda --dtype=float16 --batch_size=128 \
   --bench_steps=50 --bench_synthetic=true --profile_prefix=results/prof_mv2_fp16
 
-# PyTorch 20-epoch Apple-to-Apple training baseline
+# PyTorch 20-epoch Apple-to-Apple training baseline (vectorized multi-worker DataLoader)
 python3 example/cifar10/scripts/export_and_align.py --config example/cifar10/model_config.json \
-  --data_dir data/cifar10 --train_pytorch --model=mobilenet_v2 --dtype=float16 --epochs=20 --batch_size=128
+  --data_dir data/cifar10 --train_pytorch --model=mobilenet_v2 --dtype=float16 --epochs=20 --batch_size=128 --num_workers=4
 ```
 
-> **Note on Phase 2 Kernel, Numerical Stability & DDP Upgrades**: `Conv2d` (`auto` / `winograd`) uses tile-chunked `Winograd F(2x2, 3x3)` for both backward data (`dX`) and backward weight (`dW`) with exact `2^-2` (`0.25f`) `FP16` input/grad-output pre-scaling (compensated by cuBLAS `alpha = 4.0 / 16.0` in `FP32` workspace accumulation) to prevent high-scale `GradScaler` overflow, plus zero-transpose strided batched GEMMs for `1x1` convolutions (`N > 1, out_HW >= 256`); low-precision (`FP16`/`BF16`) `Conv2dBackward` accumulates `grad_weight`/`grad_bias` directly in `FP32`; `BatchNorm2d` uses Chan's parallel Welford algorithm (`Pack128` packet-centered `FP32` + `double` block/Split-K reduction), centered `(x - mean) * scale + beta` apply, and `NaN` propagation across fused `ReLU`/`ReLU6` and `MaxPool2d`; `GradScaler` deduplicates shared parameter gradients, promotes low-precision scalar losses to `FP32` during scaling, and reuses a cached device `found_inf_flag_`; `DistributedDataParallel` exposes `SyncBuffers` (syncing floating-point averages and `int64` `num_batches_tracked`) plus optional `broadcast_buffers`; and CIFAR-10 evaluation covers all `10,000 / 10,000` test samples via strided indices with device-side epoch loss accumulation during training.
+> **Note on Phase 3 Kernel, Multi-Tensor Optimizer, Numerical Stability & DDP Upgrades**: `Conv2d` (`auto` / `winograd`) uses tile-chunked `Winograd F(2x2, 3x3)` for both backward data (`dX`) and backward weight (`dW`) with exact `2^-2` (`0.25f`) `FP16` input/grad-output pre-scaling (compensated by cuBLAS `alpha = 4.0 / 16.0` in `FP32` workspace accumulation) to prevent high-scale `GradScaler` overflow, plus zero-transpose strided batched GEMMs for `1x1` convolutions (`N > 1, out_HW >= 256`); low-precision (`FP16`/`BF16`) `Conv2dBackward` accumulates `grad_weight`/`grad_bias` directly in `FP32`; `BatchNorm2d` uses Chan's parallel Welford algorithm (`Pack128` packet-centered `FP32` + `double` block/Split-K reduction), centered `(x - mean) * scale + beta` apply, and `NaN` propagation across fused `ReLU`/`ReLU6` and `MaxPool2d`; `GradScaler` and `optimizers::SGD` use constant-parameter-pack multi-tensor kernels (`GradUnscaleAndCheckFiniteMulti` / `SGDAccumulateGradMulti`, `kMaxMultiTensors = 64`, `float4` 128-bit vectorization, warp `__any_sync` overflow check, cached pinned host `found_inf` flag), reducing per-step optimizer + unscale kernel launches from `316` to `6` on MobileNetV2 and `124` to `2` on ResNet-18 while keeping deduplicated FP32 loss scaling and 2-stage all-or-nothing overflow safety; `AsyncBatchPrefetcher` releases slots immediately after `Backward()` with GPU `StreamWaitEvent(h2d_stream_, compute_done)` and caps OpenMP augmentation threads (`<= 4`); `DistributedDataParallel` exposes `SyncBuffers` (syncing floating-point averages and `int64` `num_batches_tracked`) plus optional `broadcast_buffers`; and CIFAR-10 evaluation covers all `10,000 / 10,000` test samples via strided indices with device-side epoch loss accumulation during training. All unit tests (`test_vision_cuda` `21 / 21`, CPU CTest `331 / 331`, CUDA CTest `357 / 357`), 177-item PyTorch alignment, and 50-step multi-tensor profiling (`50` launches per op on MobileNetV2 FP16) are verified on both local `RTX 5060` and `2 × RTX 5090` (`CUDA 13.2`, `5090_results_phase3.tar.gz`) at HEAD.
 
 ## 6. Turnkey Full-Suite Reproduction & Summary (`2 × RTX 5090` / Multi-GPU / Single-GPU)
 

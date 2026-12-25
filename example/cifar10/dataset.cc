@@ -208,7 +208,9 @@ void CIFAR10Dataset::FillBatchBuffers(const size_t *logical_indices,
   const float inv_std2 = 1.0f / std_[2];
   const std::array<float, 3> inv_stds{inv_std0, inv_std1, inv_std2};
 
-#pragma omp parallel for schedule(static) if (n >= 8)
+  [[maybe_unused]] const int omp_threads =
+      static_cast<int>(std::clamp<int64_t>((n + 15) / 16, 1, 4));
+#pragma omp parallel for schedule(static) num_threads(omp_threads) if (n >= 16)
   for (int64_t i = 0; i < n; ++i) {
     const size_t logical_idx = logical_indices != nullptr
                                    ? logical_indices[static_cast<size_t>(i)]

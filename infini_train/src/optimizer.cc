@@ -57,6 +57,10 @@ NamedParameterList Optimizer::NamedParameters() const {
   return result;
 }
 
+const std::vector<std::shared_ptr<Tensor>> &Optimizer::params() const {
+  return params_;
+}
+
 void Optimizer::set_learning_rate(float lr) { learning_rate_ = lr; }
 
 float Optimizer::learning_rate() const { return learning_rate_; }
@@ -117,25 +121,58 @@ void SGD::InitMomentumBuffers() {
 
 void SGD::Step() {
   ++t_;
+  struct SgdGroup {
+    Device device;
+    DataType param_dtype;
+    DataType grad_dtype;
+    std::vector<std::shared_ptr<Tensor>> grads;
+    std::vector<std::shared_ptr<Tensor>> params;
+    std::vector<std::shared_ptr<Tensor>> vels;
+  };
+  std::vector<SgdGroup> groups;
   for (size_t i = 0; i < params_.size(); ++i) {
     auto &param = params_[i];
-    if (!param->grad()) {
+    auto grad = param->grad();
+    if (!grad) {
       LOG(INFO) << "Skipping param with null grad.";
       continue;
     }
-    auto device = param->GetDevice();
-    core::DeviceGuard guard(device);
-    if (momentum_ == 0.0f && weight_decay_ == 0.0f) {
-      auto kernel =
-          Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-      kernel.Call<void>(param->grad(), -learning_rate_, param);
-    } else {
-      std::shared_ptr<Tensor> vel = velocity_.empty() ? nullptr : velocity_[i];
-      auto kernel = Dispatcher::Instance().GetKernel(
-          {device.type(), "SGDAccumulateGrad"});
-      kernel.Call<void>(param->grad(), param, vel, learning_rate_, momentum_,
-                        dampening_, weight_decay_, nesterov_, t_);
+    if (grad->NumElements() == 0) {
+      continue;
     }
+    const Device device = param->GetDevice();
+    const DataType param_dtype = param->Dtype();
+    const DataType grad_dtype = grad->Dtype();
+    SgdGroup *target = nullptr;
+    for (auto &g : groups) {
+      if (g.device == device && g.param_dtype == param_dtype &&
+          g.grad_dtype == grad_dtype) {
+        target = &g;
+        break;
+      }
+    }
+    if (target == nullptr) {
+      groups.push_back(SgdGroup{
+          .device = device,
+          .param_dtype = param_dtype,
+          .grad_dtype = grad_dtype,
+          .grads = {},
+          .params = {},
+          .vels = {},
+      });
+      target = &groups.back();
+    }
+    target->grads.push_back(std::move(grad));
+    target->params.push_back(param);
+    target->vels.push_back(velocity_.empty() ? nullptr : velocity_[i]);
+  }
+
+  for (auto &group : groups) {
+    core::DeviceGuard guard(group.device);
+    Dispatcher::Instance().Call<void>(
+        {group.device.type(), "SGDAccumulateGradMulti"}, &group.grads,
+        &group.params, &group.vels, learning_rate_, momentum_, dampening_,
+        weight_decay_, nesterov_, t_);
   }
 }
 

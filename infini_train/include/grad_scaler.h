@@ -5,6 +5,8 @@
 #include <string>
 #include <unordered_map>
 
+#include "infini_train/include/device.h"
+
 namespace infini_train {
 class Optimizer;
 class Tensor;
@@ -45,6 +47,8 @@ class GradScaler {
   bool unscaled_ = false;
   bool found_inf_ = false;
   mutable std::shared_ptr<Tensor> cached_found_inf_flag_;
+  mutable std::shared_ptr<int32_t> cached_host_inf_flag_;
+  mutable Device cached_host_inf_device_;
 };
 
 }  // namespace infini_train
